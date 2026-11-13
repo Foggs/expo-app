@@ -212,15 +212,36 @@ Read-only review confirmed:
   processes but does not persist them across restarts, failures, or publishing.
   Publish during a quiet period and verify real two-device play afterward.
 
-Next approval is for preparing the deployment configuration only. Machine
-selection, final schema approval, and publishing remain user-controlled gates.
-No additional EAS build or App Store submission is part of this step.
+The owner subsequently authorized configuration preparation only; see below.
+Machine selection, final schema approval, and publishing remain user-controlled
+gates. No additional EAS build or App Store submission is part of this step.
 
 Sources:
 - https://docs.replit.com/features/publishing/deployment-types
 - https://docs.replit.com/billing/aug-cloud-billing-updates
 - https://docs.replit.com/features/project-setup/ports
 - https://docs.replit.com/features/publishing/after-you-publish
+
+### Reserved VM configuration prepared; publishing on hold
+
+- Saved `deploymentTarget = "vm"` for the next publication using Replit's
+  deployment configuration tooling. Preserved the validated build and run
+  commands; no runtime source or database configuration changed.
+- Fresh deployment metadata after this change still reports the live site as
+  public Autoscale with a successful build at the same production URL.
+  No Reserved VM was started and no publication was requested.
+- The 1 vCPU / 4 GiB machine is a recommendation, **not a selected or verified
+  machine allocation**. Confirm that selection and the displayed price in
+  Publishing when the owner is ready.
+- Preserved existing workspace port mappings to avoid disrupting Expo preview
+  and its backend connection. **Production port routing is not finalized:**
+  before publishing, arrange one external HTTP port pointing to the backend
+  listening port (currently 5000), not development Metro (8081), and remove
+  unneeded external mappings from the deployment configuration. Do not publish
+  the current preview mappings without this check.
+- Final release gates remain: production port preparation, machine/cost
+  confirmation, database target and schema-preview approval, then explicit
+  owner authorization to publish. Preparation is not release approval.
 
 ## Goal and rules
 
