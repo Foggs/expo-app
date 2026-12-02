@@ -58,6 +58,14 @@ describe("HTTP route validation", () => {
     });
   }
 
+  function sendRaw(method: string, path: string, body: string, headers: Record<string, string> = {}) {
+    return fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    });
+  }
+
   it("rejects invalid gallery saves with per-field errors", async () => {
     const response = await send("POST", "/api/gallery", {
       strokes: [{ id: "s", path: "M0 0", color: "#000", strokeWidth: 0 }],
@@ -68,6 +76,27 @@ describe("HTTP route validation", () => {
     expect(body.message).toBe("Invalid drawing data");
     expect(Object.keys(body.errors).sort()).toEqual(["roundCount", "strokes"]);
     expect(body.errors.roundCount.every((message) => typeof message === "string")).toBe(true);
+    expect(storageCalls).toEqual([]);
+  });
+
+  it("keeps the 2 MiB JSON request limit and Zod field errors", async () => {
+    const limit = 2 * 1024 * 1024;
+    const prefix = '{"reportType":"match","gameId":"';
+    const suffix = '","reason":"spam"}';
+    const exactLimitBody = prefix + "x".repeat(limit - prefix.length - suffix.length) + suffix;
+    expect(Buffer.byteLength(exactLimitBody)).toBe(limit);
+
+    const exactLimitResponse = await sendRaw("POST", "/api/reports", exactLimitBody, {
+      "x-session-token": SESSION_TOKEN,
+    });
+    expect(exactLimitResponse.status).toBe(400);
+    const parsed = await exactLimitResponse.json() as { errors: Record<string, string[]> };
+    expect(parsed.errors).toHaveProperty("gameId");
+
+    const oversizedResponse = await sendRaw("POST", "/api/reports", `${exactLimitBody} `, {
+      "x-session-token": SESSION_TOKEN,
+    });
+    expect(oversizedResponse.status).toBe(413);
     expect(storageCalls).toEqual([]);
   });
 
@@ -253,9 +282,19 @@ describe("WebSocket message validation", () => {
     client.ws.close();
   });
 
-  it("rejects WebSocket messages larger than the payload limit", async () => {
-    const client = await connect();
-    client.ws.send(JSON.stringify({ type: "ping", padding: "x".repeat(600 * 1024) }));
-    expect(await client.closed).toBe(1009);
+  it("keeps the 512 KiB WebSocket payload boundary", async () => {
+    const limit = 512 * 1024;
+    const ping = JSON.stringify({ type: "ping" });
+    const exactLimitMessage = ping + " ".repeat(limit - Buffer.byteLength(ping));
+    expect(Buffer.byteLength(exactLimitMessage)).toBe(limit);
+
+    const exactLimitClient = await connect();
+    exactLimitClient.ws.send(exactLimitMessage);
+    // The valid message reaches the authentication gate; it is not rejected as oversized.
+    expect(await exactLimitClient.closed).toBe(1008);
+
+    const oversizedClient = await connect();
+    oversizedClient.ws.send(`${exactLimitMessage} `);
+    expect(await oversizedClient.closed).toBe(1009);
   });
 });
