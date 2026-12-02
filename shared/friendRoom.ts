@@ -1,6 +1,10 @@
 export const ROOM_CODE_LENGTH = 6;
 export const ROOM_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
+/** Sent to a player still waiting in a room that expired before their friend joined. */
+export const ROOM_EXPIRED_WAITING_MESSAGE =
+  "This invite code has expired. Create a new code to play with your friend.";
+
 const ROOM_CODE_PATTERN = new RegExp(
   `^[${ROOM_CODE_ALPHABET}]{${ROOM_CODE_LENGTH}}$`
 );

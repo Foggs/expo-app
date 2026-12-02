@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
 import {
   INVITE_MATCH_CONNECTION_MESSAGE,
   INVITE_MATCH_GONE_MESSAGE,
@@ -59,6 +60,7 @@ describe("joining the room an accepted invite reserved", () => {
       "Room has expired.",
       "Room expired or was closed by host.",
       "Host is no longer available.",
+      ROOM_EXPIRED_WAITING_MESSAGE,
     ]) {
       expect(inviteMatchProgress({ ...waiting, roomError, elapsedMs: 0 }))
         .toEqual({ kind: "failed", message: INVITE_MATCH_GONE_MESSAGE });

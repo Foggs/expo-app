@@ -1,3 +1,5 @@
+import { ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
+
 /** How long both players get to reach the room an accepted invite reserved. */
 export const INVITE_MATCH_TIMEOUT_MS = 20_000;
 
@@ -21,6 +23,7 @@ const ROOM_GONE_ERRORS = new Set([
   "Room has expired.",
   "Room expired or was closed by host.",
   "Host is no longer available.",
+  ROOM_EXPIRED_WAITING_MESSAGE,
 ]);
 
 export type InviteMatchProgress =

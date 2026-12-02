@@ -5,6 +5,7 @@ import { wsClientMessageSchema, type WsServerMessage, type WsClientMessage } fro
 import {
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
+  ROOM_EXPIRED_WAITING_MESSAGE,
   isValidRoomCode,
 } from "@shared/friendRoom";
 import { storage, type PlayerIdentity } from "./storage";
@@ -27,15 +28,15 @@ const MAX_DRAW_MESSAGES_PER_MINUTE = 1_200;
 const MATCHMAKING_TIMEOUT = 120_000; // 2 minutes
 const RATE_LIMIT_WINDOW = 60_000;
 const RATE_LIMIT_DIAGNOSTIC_INTERVAL = 10_000;
-const ROOM_CLEANUP_INTERVAL = 60_000;
+const DEFAULT_ROOM_CLEANUP_INTERVAL_MS = 60_000;
 const ROOM_CLEANUP_DELAY = 120_000; // 2 minutes after completion
-const FRIEND_ROOM_TTL = 10 * 60_000; // 10 minutes
+const DEFAULT_FRIEND_ROOM_TTL_MS = 10 * 60_000; // 10 minutes
 const MAX_ROOM_CODE_ATTEMPTS = 25;
 const MAX_CONNECTIONS = 500;
 const MAX_ROOM_JOINS_PER_MINUTE = 10;
 const MAX_PENDING_AUTH_MESSAGES = 20;
 /** How long both players have to reach a room reserved by an accepted invite. */
-const INVITE_ROOM_TTL = 60_000;
+const DEFAULT_INVITE_ROOM_TTL_MS = 60_000;
 
 interface PlayerConnection extends SocialConnection {
   ws: WebSocket;
@@ -121,7 +122,7 @@ const friendHubDeps: FriendHubDeps = {
       guestId: null,
       allowedPlayerKeys: [firstPlayerKey, secondPlayerKey],
       createdAt: now,
-      expiresAt: now + INVITE_ROOM_TTL,
+      expiresAt: now + inviteRoomTtlMs,
     });
     return roomCode;
   },
@@ -131,6 +132,8 @@ let friendHub: FriendHub = createFriendHub(friendHubDeps);
 let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 let matchmakingTimer: ReturnType<typeof setInterval> | null = null;
 let roomCleanupTimer: ReturnType<typeof setInterval> | null = null;
+let friendRoomTtlMs = DEFAULT_FRIEND_ROOM_TTL_MS;
+let inviteRoomTtlMs = DEFAULT_INVITE_ROOM_TTL_MS;
 
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).substr(2, 9);
@@ -350,6 +353,34 @@ function removeFriendRoom(roomCode: string): void {
   friendRooms.delete(roomCode);
 }
 
+/**
+ * Closes a room whose time ran out, telling the players still in it. A host
+ * left waiting would otherwise keep sharing a code that no longer works.
+ * `exceptId` skips a player who is told separately (one joining too late).
+ */
+function expireFriendRoom(roomCode: string, exceptId: string | null = null): void {
+  const room = friendRooms.get(roomCode);
+  if (!room) return;
+
+  const hostConn = getOpenConnection(room.hostId);
+  if (hostConn && hostConn.id !== exceptId && hostConn.friendRoomCode === roomCode) {
+    sendMessage(hostConn, {
+      type: "room_error",
+      message: ROOM_EXPIRED_WAITING_MESSAGE,
+      code: "ROOM_EXPIRED",
+    });
+  }
+  const guestConn = getOpenConnection(room.guestId);
+  if (guestConn && guestConn.id !== exceptId && guestConn.friendRoomCode === roomCode) {
+    sendMessage(guestConn, {
+      type: "room_error",
+      message: "Room expired or was closed by host.",
+      code: "ROOM_EXPIRED",
+    });
+  }
+  removeFriendRoom(roomCode);
+}
+
 function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void {
   const roomCode = conn.friendRoomCode;
   if (!roomCode) return;
@@ -379,7 +410,7 @@ function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void
 
   if (room.guestId === conn.id) {
     room.guestId = null;
-    room.expiresAt = Date.now() + FRIEND_ROOM_TTL;
+    room.expiresAt = Date.now() + friendRoomTtlMs;
 
     const hostConn = getOpenConnection(room.hostId);
     if (notifyOtherPlayer && hostConn) {
@@ -609,7 +640,7 @@ function handleCreateRoom(conn: PlayerConnection): void {
     guestId: null,
     allowedPlayerKeys: null,
     createdAt: now,
-    expiresAt: now + FRIEND_ROOM_TTL,
+    expiresAt: now + friendRoomTtlMs,
   };
 
   friendRooms.set(roomCode, room);
@@ -684,7 +715,7 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
   }
 
   if (Date.now() > room.expiresAt) {
-    removeFriendRoom(roomCode);
+    expireFriendRoom(roomCode, conn.id);
     sendMessage(conn, {
       type: "room_error",
       message: "Room has expired.",
@@ -731,7 +762,7 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
   }
 
   room.guestId = conn.id;
-  room.expiresAt = Date.now() + FRIEND_ROOM_TTL;
+  room.expiresAt = Date.now() + friendRoomTtlMs;
   conn.friendRoomCode = roomCode;
 
   sendMessage(conn, { type: "room_joined", roomCode });
@@ -744,7 +775,7 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
   } catch (err) {
     room.guestId = null;
     conn.friendRoomCode = null;
-    room.expiresAt = Date.now() + FRIEND_ROOM_TTL;
+    room.expiresAt = Date.now() + friendRoomTtlMs;
     console.error(`Failed to start friend room ${roomCode}:`, err);
     sendMessage(conn, {
       type: "room_error",
@@ -1202,9 +1233,19 @@ export function applyPlayerBlock(firstKeys: string[], secondKeys: string[]): voi
   friendHub.applyBlock(firstKeys, secondKeys);
 }
 
-export type WebSocketOptions = FriendHubOptions;
+export type WebSocketOptions = FriendHubOptions & {
+  /** How long a room-code room waits for a friend. Defaults to 10 minutes. */
+  friendRoomTtlMs?: number;
+  /** How long a room reserved by an accepted invite waits for both players. Defaults to 60 s. */
+  inviteRoomTtlMs?: number;
+  /** How often expired rooms are closed. Defaults to 60 s. */
+  roomCleanupIntervalMs?: number;
+};
 
 export function setupWebSocket(server: Server, options: WebSocketOptions = {}): WebSocketServer {
+  friendRoomTtlMs = options.friendRoomTtlMs ?? DEFAULT_FRIEND_ROOM_TTL_MS;
+  inviteRoomTtlMs = options.inviteRoomTtlMs ?? DEFAULT_INVITE_ROOM_TTL_MS;
+  const roomCleanupIntervalMs = options.roomCleanupIntervalMs ?? DEFAULT_ROOM_CLEANUP_INTERVAL_MS;
   friendHub.closeAll();
   friendHub = createFriendHub(friendHubDeps, options);
 
@@ -1285,20 +1326,7 @@ export function setupWebSocket(server: Server, options: WebSocketOptions = {}): 
       const guestAlive = Boolean(guestConn && guestConn.ws.readyState === WebSocket.OPEN);
 
       if (!hostAlive || now > room.expiresAt) {
-        if (hostConn) {
-          clearFriendRoomCode(hostConn, roomCode);
-        }
-        if (guestConn) {
-          clearFriendRoomCode(guestConn, roomCode);
-          if (guestAlive) {
-            sendMessage(guestConn, {
-              type: "room_error",
-              message: "Room expired or was closed by host.",
-              code: "ROOM_EXPIRED",
-            });
-          }
-        }
-        friendRooms.delete(roomCode);
+        expireFriendRoom(roomCode);
         continue;
       }
 
@@ -1307,7 +1335,7 @@ export function setupWebSocket(server: Server, options: WebSocketOptions = {}): 
           clearFriendRoomCode(guestConn, roomCode);
         }
         room.guestId = null;
-        room.expiresAt = now + FRIEND_ROOM_TTL;
+        room.expiresAt = now + friendRoomTtlMs;
         if (hostConn && hostConn.ws.readyState === WebSocket.OPEN) {
           sendMessage(hostConn, {
             type: "room_error",
@@ -1317,7 +1345,7 @@ export function setupWebSocket(server: Server, options: WebSocketOptions = {}): 
         }
       }
     }
-  }, ROOM_CLEANUP_INTERVAL);
+  }, roomCleanupIntervalMs);
 
   wss.on("connection", (ws: WebSocket, req: IncomingMessage) => {
     if (connections.size >= MAX_CONNECTIONS) {

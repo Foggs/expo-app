@@ -14,7 +14,7 @@ import {
   View,
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
-import { ROOM_CODE_LENGTH } from "@shared/friendRoom";
+import { ROOM_CODE_LENGTH, ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
 import BaseModal from "@/components/BaseModal";
 import type { FriendRoomStatus } from "@/contexts/WebSocketContext";
 import type { ThemeColors } from "@/hooks/useThemeColors";
@@ -53,6 +53,9 @@ export default function FriendsMatchModal({
 }: FriendsMatchModalProps) {
   const isLoading = status === "creating" || status === "joining";
   const isWaiting = status === "waiting_for_friend";
+  // The code this player was sharing stopped working: offer a fresh one.
+  const codeExpired = roomError === ROOM_EXPIRED_WAITING_MESSAGE;
+  const createLabel = codeExpired ? "Create New Invite Code" : "Create Invite Code";
   const inviteLink = roomCode ? createFriendInviteLink(roomCode) : null;
   const inviteMessage =
     roomCode && inviteLink
@@ -162,6 +165,12 @@ export default function FriendsMatchModal({
           Share an invite code to play with your friends, or enter the code a friend sent you.
         </Text>
 
+        {roomError ? (
+          <Text style={[styles.errorText, { color: colors.error }]} accessibilityRole="alert">
+            {roomError}
+          </Text>
+        ) : null}
+
         {isWaiting && roomCode && inviteLink ? (
           <>
             <View style={[styles.roomCodeBox, { borderColor: colors.border }]}>
@@ -255,10 +264,10 @@ export default function FriendsMatchModal({
               disabled={isLoading}
               style={[styles.primaryButton, { backgroundColor: colors.tint }, isLoading && styles.disabled]}
               accessibilityRole="button"
-              accessibilityLabel="Create invite code"
+              accessibilityLabel={createLabel}
             >
-              <Ionicons name="add-circle-outline" size={20} color="#fff" />
-              <Text style={styles.primaryText}>Create Invite Code</Text>
+              <Ionicons name={codeExpired ? "refresh-outline" : "add-circle-outline"} size={20} color="#fff" />
+              <Text style={styles.primaryText}>{createLabel}</Text>
             </Pressable>
 
             <View style={styles.joinRow}>
@@ -320,12 +329,6 @@ export default function FriendsMatchModal({
               <Ionicons name="chevron-forward" size={18} color={colors.textSecondary} />
             </Pressable>
           </>
-        ) : null}
-
-        {roomError ? (
-          <Text style={[styles.errorText, { color: colors.error }]} accessibilityRole="alert">
-            {roomError}
-          </Text>
         ) : null}
 
         <Pressable

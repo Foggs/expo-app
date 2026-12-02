@@ -1,0 +1,286 @@
+import { randomBytes } from "node:crypto";
+import type { Server } from "node:http";
+import express from "express";
+import type { Pool } from "pg";
+import WebSocket from "ws";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
+import { createGameCenterVerifier } from "../gameCenterVerifier";
+import { startIsolatedDatabase, type IsolatedDatabase } from "./support/realServer";
+import {
+  generateTestCertificates,
+  signTestProof,
+  TEST_INTERMEDIATE_URL,
+  type TestCertificateSet,
+} from "./support/testCertificates";
+
+// A player left waiting in a friend room must hear when it closes, instead of
+// sharing a code that no longer works. Runs the real routes and WebSocket
+// server against a throwaway Postgres database, with short room lifetimes.
+
+const BUNDLE_ID = "app.replit.sketchduel";
+const TEST_TIMEOUT_MS = 60_000;
+const MESSAGE_TIMEOUT_MS = 10_000;
+const FRIEND_ROOM_TTL_MS = 1_500;
+const INVITE_ROOM_TTL_MS = 1_500;
+const ROOM_CLEANUP_INTERVAL_MS = 200;
+/** Long enough for the cleanup timer to run several times, well inside the room lifetime. */
+const EARLY_CHECK_MS = 600;
+/** Cleanup that never runs during a test, so only a late join can find the expired room. */
+const NO_CLEANUP_INTERVAL_MS = 10 * 60_000;
+
+type ServerMessage = { type: string; [key: string]: unknown };
+
+let certs: TestCertificateSet;
+let database: IsolatedDatabase;
+let previousDatabaseUrl: string | undefined;
+let httpServer: Server;
+type WebSocketModule = typeof import("../websocket");
+let setupWebSocket: WebSocketModule["setupWebSocket"];
+let wss: ReturnType<WebSocketModule["setupWebSocket"]> | undefined;
+let appPool: Pool;
+let baseUrl: string;
+let wsUrl: string;
+const openClients: Client[] = [];
+
+function newDeviceToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/** A device signed in to Game Center as this player; returns its session token. */
+async function linkedDevice(gcId: string): Promise<string> {
+  const token = newDeviceToken();
+  const proof = signTestProof({ signer: certs.appleSigner, playerId: gcId, bundleId: BUNDLE_ID, timestamp: Date.now() });
+  const response = await fetch(`${baseUrl}/api/identity/game-center`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-session-token": token },
+    body: JSON.stringify(proof),
+  });
+  expect(response.status).toBe(200);
+  return token;
+}
+
+/** A WebSocket session that records every server message and lets tests consume them in order. */
+class Client {
+  private readonly inbox: ServerMessage[] = [];
+  private waiters: (() => void)[] = [];
+
+  private constructor(private readonly ws: WebSocket) {
+    ws.on("message", (data) => {
+      this.inbox.push(JSON.parse(data.toString()) as ServerMessage);
+      for (const wake of this.waiters.splice(0)) wake();
+    });
+  }
+
+  static async open(token: string): Promise<Client> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolveOpen, reject) => {
+      ws.once("open", () => resolveOpen());
+      ws.once("error", reject);
+    });
+    const client = new Client(ws);
+    openClients.push(client);
+    client.send({ type: "authenticate", sessionToken: token });
+    return client;
+  }
+
+  send(message: Record<string, unknown>): void {
+    this.ws.send(JSON.stringify(message));
+  }
+
+  /** Removes and returns the first message of this type, waiting if needed. */
+  async take(type: string): Promise<ServerMessage> {
+    const deadline = Date.now() + MESSAGE_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      const index = this.inbox.findIndex((message) => message.type === type);
+      if (index !== -1) return this.inbox.splice(index, 1)[0];
+      await new Promise<void>((wake) => {
+        const timer = setTimeout(wake, 100);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          wake();
+        });
+      });
+    }
+    throw new Error(`Timed out waiting for ${type}; inbox ${JSON.stringify(this.inbox)}`);
+  }
+
+  /** Messages of this type received so far, without consuming them. */
+  received(type: string): ServerMessage[] {
+    return this.inbox.filter((message) => message.type === type);
+  }
+
+  async close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return;
+    await new Promise<void>((resolveClose) => {
+      this.ws.once("close", () => resolveClose());
+      this.ws.close();
+    });
+  }
+}
+
+async function stopWebSocket(): Promise<void> {
+  const current = wss;
+  if (!current) return;
+  wss = undefined;
+  for (const client of current.clients) client.terminate();
+  await new Promise<void>((resolveClose) => current.close(() => resolveClose()));
+}
+
+/** (Re)starts the WebSocket server on the shared HTTP server with short room lifetimes. */
+async function startWebSocket(roomCleanupIntervalMs: number): Promise<void> {
+  await stopWebSocket();
+  wss = setupWebSocket(httpServer, {
+    friendRoomTtlMs: FRIEND_ROOM_TTL_MS,
+    inviteRoomTtlMs: INVITE_ROOM_TTL_MS,
+    roomCleanupIntervalMs,
+  });
+}
+
+beforeAll(async () => {
+  certs = generateTestCertificates();
+  database = await startIsolatedDatabase();
+  previousDatabaseUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = database.databaseUrl;
+
+  // Imported after DATABASE_URL points at the throwaway database.
+  const [{ registerRoutes }, websocketModule, dbModule] = await Promise.all([
+    import("../routes"),
+    import("../websocket"),
+    import("../db"),
+  ]);
+  appPool = dbModule.pool as Pool;
+  setupWebSocket = websocketModule.setupWebSocket;
+
+  const gameCenterVerifier = createGameCenterVerifier({
+    bundleIds: [BUNDLE_ID],
+    trustedRoots: [certs.root],
+    fetchCertificate: async (url) => (url === TEST_INTERMEDIATE_URL ? certs.intermediateDer : certs.appleSigner.der),
+  });
+
+  const app = express();
+  app.use(express.json({ limit: "2mb" }));
+  httpServer = await registerRoutes(app, { gameCenterVerifier, identityLinksPerMinute: 1_000 });
+  await startWebSocket(ROOM_CLEANUP_INTERVAL_MS);
+  await new Promise<void>((resolveListen) => httpServer.listen(0, "127.0.0.1", resolveListen));
+  const address = httpServer.address();
+  if (!address || typeof address === "string") throw new Error("Test server did not bind to a TCP port");
+  baseUrl = `http://127.0.0.1:${address.port}`;
+  wsUrl = `ws://127.0.0.1:${address.port}/ws`;
+}, TEST_TIMEOUT_MS);
+
+afterAll(async () => {
+  await Promise.all(openClients.map((client) => client.close()));
+  await stopWebSocket();
+  if (httpServer?.listening) {
+    await new Promise<void>((resolveClose) => httpServer.close(() => resolveClose()));
+  }
+  await appPool?.end();
+  await database?.stop();
+  certs?.cleanup();
+  if (previousDatabaseUrl === undefined) delete process.env.DATABASE_URL;
+  else process.env.DATABASE_URL = previousDatabaseUrl;
+}, TEST_TIMEOUT_MS);
+
+describe("Friend room expiry", () => {
+  it("tells a host waiting with a room code that the code expired", async () => {
+    const host = await Client.open(newDeviceToken());
+    host.send({ type: "create_room" });
+    const created = await host.take("room_created");
+    const roomCode = created.roomCode as string;
+    expect(roomCode).toMatch(/^[A-Z0-9]{6}$/);
+
+    // Still open while it has time left.
+    await new Promise((resolveWait) => setTimeout(resolveWait, EARLY_CHECK_MS));
+    expect(host.received("room_error")).toEqual([]);
+
+    expect(await host.take("room_error")).toEqual({
+      type: "room_error",
+      message: ROOM_EXPIRED_WAITING_MESSAGE,
+      code: "ROOM_EXPIRED",
+    });
+
+    // The code no longer works for a friend who tries it late.
+    const lateFriend = await Client.open(newDeviceToken());
+    lateFriend.send({ type: "join_room", roomCode });
+    expect(await lateFriend.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+    // The host can make a fresh room straight away.
+    host.send({ type: "create_room" });
+    const fresh = await host.take("room_created");
+    expect(fresh.roomCode).not.toBe(roomCode);
+
+    await Promise.all([host.close(), lateFriend.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  it("tells the first player in a room reserved by an accepted invite when it expires", async () => {
+    const [ivyToken, jackToken] = await Promise.all([
+      linkedDevice("T:_expiry-ivy"),
+      linkedDevice("T:_expiry-jack"),
+    ]);
+    const ivySocial = await Client.open(ivyToken);
+    const jackSocial = await Client.open(jackToken);
+    ivySocial.send({ type: "set_friends", friendIds: ["T:_expiry-jack"] });
+    jackSocial.send({ type: "set_friends", friendIds: ["T:_expiry-ivy"] });
+    await Promise.all([ivySocial.take("friends_status"), jackSocial.take("friends_status")]);
+
+    ivySocial.send({ type: "invite_friend", playerId: "T:_expiry-jack" });
+    await ivySocial.take("invite_sent");
+    const received = await jackSocial.take("invite_received");
+    jackSocial.send({ type: "respond_invite", inviteId: received.inviteId, accept: true });
+    const accepted = await ivySocial.take("invite_accepted");
+    const roomCode = accepted.roomCode as string;
+
+    // Ivy reaches the room; Jack never does.
+    const ivyGame = await Client.open(ivyToken);
+    ivyGame.send({ type: "join_room", roomCode });
+    await ivyGame.take("room_joined");
+
+    expect(await ivyGame.take("room_error")).toEqual({
+      type: "room_error",
+      message: ROOM_EXPIRED_WAITING_MESSAGE,
+      code: "ROOM_EXPIRED",
+    });
+
+    const jackGame = await Client.open(jackToken);
+    jackGame.send({ type: "join_room", roomCode });
+    expect(await jackGame.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+    await Promise.all([ivySocial.close(), jackSocial.close(), ivyGame.close(), jackGame.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  describe("when a friend joins after the code expired but before cleanup", () => {
+    beforeAll(() => startWebSocket(NO_CLEANUP_INTERVAL_MS));
+
+    it("tells both the late friend and the waiting host, and the host can make a new code", async () => {
+      const host = await Client.open(newDeviceToken());
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+
+      await new Promise((resolveWait) => setTimeout(resolveWait, FRIEND_ROOM_TTL_MS + 200));
+      expect(host.received("room_error")).toEqual([]);
+
+      const lateFriend = await Client.open(newDeviceToken());
+      lateFriend.send({ type: "join_room", roomCode });
+      expect(await lateFriend.take("room_error")).toEqual({
+        type: "room_error",
+        message: "Room has expired.",
+        code: "ROOM_EXPIRED",
+      });
+      expect(await host.take("room_error")).toEqual({
+        type: "room_error",
+        message: ROOM_EXPIRED_WAITING_MESSAGE,
+        code: "ROOM_EXPIRED",
+      });
+      expect(lateFriend.received("room_error")).toEqual([]);
+
+      host.send({ type: "create_room" });
+      const fresh = await host.take("room_created");
+      expect(fresh.roomCode).not.toBe(roomCode);
+      lateFriend.send({ type: "join_room", roomCode: fresh.roomCode });
+      await Promise.all([host.take("match_found"), lateFriend.take("match_found")]);
+
+      await Promise.all([host.close(), lateFriend.close()]);
+    }, TEST_TIMEOUT_MS);
+  });
+});
