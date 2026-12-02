@@ -50,6 +50,19 @@ export default function ResultsScreen() {
         : social.statuses[rematchFriend] === "online" && social.connected && !social.outgoing && !social.sending
           ? "ready"
           : "unavailable";
+  // A regular match against a friend: ask the server whether the opponent is
+  // a visible mutual friend. Asked again after the friends list reloads or a
+  // friend comes online, since either can change the answer.
+  const { findRematchFriend, loaded: friendsLoaded, connected: friendsConnected } = social;
+  const activeFriendsKey = Object.keys(social.statuses)
+    .filter((playerId) => social.statuses[playerId] !== "offline")
+    .sort()
+    .join("\n");
+  useEffect(() => {
+    if (rematchFriend || !opponentPlayerId || !friendsLoaded || !friendsConnected) return;
+    findRematchFriend(opponentPlayerId);
+  }, [rematchFriend, opponentPlayerId, friendsLoaded, friendsConnected, activeFriendsKey, findRematchFriend]);
+
   const insets = useSafeAreaInsets();
   const { isDark, colors } = useThemeColors();
   const { topPadding, bottomPadding } = useScreenPadding(insets);

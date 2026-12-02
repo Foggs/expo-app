@@ -48,6 +48,11 @@ type SocialContextValue = FriendsState & {
   clearNotice(): void;
   /** Forget the friend offered for a rematch (the next match was not an invite match). */
   clearRematchFriend(): void;
+  /**
+   * Asks the server whether the opponent of the match that just ended (their
+   * account key) is a visible mutual friend; if so they become `rematchFriend`.
+   */
+  findRematchFriend(opponentPlayerId: string): void;
   openSettings(): void;
 };
 
@@ -252,6 +257,11 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     }
   }, [send]);
 
+  const findRematchFriend = useCallback((opponentPlayerId: string) => {
+    dispatch({ type: "rematch_lookup_requested", opponentPlayerId });
+    send({ type: "find_rematch_friend", opponentPlayerId });
+  }, [send]);
+
   const nameFor = useCallback((playerId: string) => (
     deviceFriends.find((friend) => friend.playerId === playerId)?.displayName ?? "Your friend"
   ), [deviceFriends]);
@@ -272,8 +282,12 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
     consumeAcceptedRoom: () => dispatch({ type: "accepted_room_consumed" }),
     clearNotice: () => dispatch({ type: "notice_cleared" }),
     clearRematchFriend: () => dispatch({ type: "rematch_cleared" }),
+    findRematchFriend,
     openSettings: () => void Linking.openSettings().catch(() => undefined),
-  }), [state, availability, connected, friends, nameFor, refreshFriends, inviteFriend, cancelInvite, setVisibility, respondToInvite]);
+  }), [
+    state, availability, connected, friends, nameFor, refreshFriends, inviteFriend, cancelInvite, setVisibility,
+    respondToInvite, findRematchFriend,
+  ]);
 
   return <SocialContext.Provider value={value}>{children}</SocialContext.Provider>;
 }

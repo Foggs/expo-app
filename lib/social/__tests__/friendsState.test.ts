@@ -165,6 +165,28 @@ describe("friends state", () => {
     expect(apply(state, { type: "friend_removed", playerId: ALICE }).rematchFriend).toBe(BOB);
   });
 
+  it("offers a rematch with a regular-match opponent only when the server says they are a friend", () => {
+    const OPPONENT = "a".repeat(64);
+    const OTHER = "b".repeat(64);
+    let state = friendsReducer(INITIAL_FRIENDS_STATE, { type: "rematch_lookup_requested", opponentPlayerId: OPPONENT });
+    expect(state.rematchLookup).toBe(OPPONENT);
+    // Not a friend (or hidden or blocked): nothing is offered.
+    state = apply(state, { type: "rematch_friend", opponentPlayerId: OPPONENT, playerId: null });
+    expect(state.rematchFriend).toBeNull();
+    // An answer about an earlier opponent is ignored.
+    state = apply(state, { type: "rematch_friend", opponentPlayerId: OTHER, playerId: BOB });
+    expect(state.rematchFriend).toBeNull();
+    state = apply(state, { type: "rematch_friend", opponentPlayerId: OPPONENT, playerId: ALICE });
+    expect(state.rematchFriend).toBe(ALICE);
+    // A later "not visible" answer (e.g. after a reconnect) keeps the friend already offered.
+    expect(apply(state, { type: "rematch_friend", opponentPlayerId: OPPONENT, playerId: null }).rematchFriend).toBe(ALICE);
+    // A block removes the offer; starting a non-invite match forgets the lookup too.
+    expect(apply(state, { type: "friend_removed", playerId: ALICE }).rematchFriend).toBeNull();
+    const cleared = friendsReducer(state, { type: "rematch_cleared" });
+    expect(cleared).toMatchObject({ rematchFriend: null, rematchLookup: null });
+    expect(apply(cleared, { type: "rematch_friend", opponentPlayerId: OPPONENT, playerId: ALICE }).rematchFriend).toBeNull();
+  });
+
   it("ignores messages that do not match the schema", () => {
     expect(socialServerMessageSchema.safeParse({ type: "visibility_status", visibility: "hidden" }).success).toBe(false);
     expect(socialServerMessageSchema.safeParse({ type: "friend_presence", playerId: ALICE, status: "busy" }).success).toBe(true);

@@ -1205,6 +1205,9 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
     case "set_visibility":
       void friendHub.setVisibility(conn, msg.visibility);
       break;
+    case "find_rematch_friend":
+      void friendHub.findRematchFriend(conn, msg.opponentPlayerId);
+      break;
   }
 }
 

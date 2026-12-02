@@ -86,7 +86,8 @@ export default function HomeScreen() {
     (info: MatchInfo) => {
       if (navigatedRef.current) return;
       navigatedRef.current = true;
-      // Only a match started from an invite can be rematched with one tap.
+      // A match not started from an invite forgets the last invite friend; its
+      // results screen asks the server whether the new opponent is a friend.
       if (!inviteMatchActiveRef.current) clearRematchFriend();
       inviteMatchActiveRef.current = false;
       setInviteMatch(null);

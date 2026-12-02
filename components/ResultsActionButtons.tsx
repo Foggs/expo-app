@@ -13,7 +13,7 @@ interface ResultsActionButtonsProps {
   onPlayAgain: () => void;
   onHome: () => void;
   onViewGallery: () => void;
-  /** One-tap rematch with the friend from an invite match. Omitted when there is none. */
+  /** One-tap rematch when the opponent is a mutual Game Center friend. Omitted otherwise. */
   rematch?: {
     friendName: string;
     state: "ready" | "sending" | "waiting" | "unavailable";

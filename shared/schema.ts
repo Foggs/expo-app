@@ -261,6 +261,8 @@ export const wsClientMessageSchema = z.discriminatedUnion("type", [
   }).strict(),
   z.object({ type: z.literal("cancel_invite"), inviteId: friendInviteIdSchema }).strict(),
   z.object({ type: z.literal("set_visibility"), visibility: friendVisibilitySchema }).strict(),
+  /** After a match: is this opponent (the account key from match_found) one of my friends? */
+  z.object({ type: z.literal("find_rematch_friend"), opponentPlayerId: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
 ]);
 
 /** "busy" is a friend with Do Not Disturb on. Appear Offline shows as "offline". */
@@ -326,7 +328,9 @@ export type WsServerMessage =
   | { type: "invite_accepted"; inviteId: string; roomCode: string }
   | { type: "invite_closed"; inviteId: string; reason: FriendInviteClosedReason }
   | { type: "invite_error"; code: FriendInviteErrorCode; message: string }
-  | { type: "visibility_status"; visibility: FriendVisibility };
+  | { type: "visibility_status"; visibility: FriendVisibility }
+  /** The opponent's Game Center ID when they are a visible mutual friend; otherwise null. */
+  | { type: "rematch_friend"; opponentPlayerId: string; playerId: string | null };
 
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type User = typeof users.$inferSelect;

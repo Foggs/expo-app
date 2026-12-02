@@ -28,6 +28,7 @@ export const socialServerMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({ type: z.literal("invite_error"), code: z.string(), message: z.string() }),
   z.object({ type: z.literal("visibility_status"), visibility: friendVisibilitySchema }),
+  z.object({ type: z.literal("rematch_friend"), opponentPlayerId: z.string(), playerId: z.string().nullable() }),
 ]);
 
 export type SocialServerMessage = z.infer<typeof socialServerMessageSchema>;
@@ -50,8 +51,14 @@ export type FriendsState = {
   incoming: Invite[];
   /** A match room both players should join, set when an invite is accepted. */
   acceptedRoom: { roomCode: string; playerId: string } | null;
-  /** The friend from the latest invite match, offered as a one-tap rematch after it ends. */
+  /**
+   * The friend from the latest match, offered as a one-tap rematch after it
+   * ends: set by an accepted invite, or by the server confirming that the
+   * opponent of a regular match is a mutual friend.
+   */
   rematchFriend: string | null;
+  /** The opponent (account key) of the latest match, while asking the server whether they are a friend. */
+  rematchLookup: string | null;
   notice: FriendsNotice | null;
   /** This player's saved visibility, once the server has sent it. */
   visibility: FriendVisibility | null;
@@ -67,6 +74,7 @@ export const INITIAL_FRIENDS_STATE: FriendsState = {
   incoming: [],
   acceptedRoom: null,
   rematchFriend: null,
+  rematchLookup: null,
   notice: null,
   visibility: null,
   visibilitySaving: null,
@@ -78,6 +86,7 @@ export type FriendsAction =
   | { type: "visibility_requested"; visibility: FriendVisibility }
   | { type: "accepted_room_consumed" }
   | { type: "rematch_cleared" }
+  | { type: "rematch_lookup_requested"; opponentPlayerId: string }
   | { type: "notice_cleared" }
   | { type: "connection_lost" }
   | { type: "reset" };
@@ -91,7 +100,13 @@ export function friendsReducer(state: FriendsState, action: FriendsAction): Frie
     case "visibility_requested":
       return { ...state, visibilitySaving: action.visibility, notice: null };
     case "rematch_cleared":
-      return state.rematchFriend === null ? state : { ...state, rematchFriend: null };
+      return state.rematchFriend === null && state.rematchLookup === null
+        ? state
+        : { ...state, rematchFriend: null, rematchLookup: null };
+    case "rematch_lookup_requested":
+      return state.rematchLookup === action.opponentPlayerId
+        ? state
+        : { ...state, rematchLookup: action.opponentPlayerId };
     case "accepted_room_consumed":
       return { ...state, acceptedRoom: null };
     case "notice_cleared":
@@ -166,6 +181,7 @@ function applyServerMessage(state: FriendsState, message: SocialServerMessage, n
         incoming: state.incoming.filter((candidate) => candidate.inviteId !== message.inviteId),
         acceptedRoom: { roomCode: message.roomCode, playerId: invite.playerId },
         rematchFriend: invite.playerId,
+        rematchLookup: null,
         notice: null,
       };
     }
@@ -189,6 +205,11 @@ function applyServerMessage(state: FriendsState, message: SocialServerMessage, n
           : { kind: "invite_closed", role: "receiver", playerId: invite.playerId, reason: message.reason },
       };
     }
+    case "rematch_friend":
+      // Only the answer for the latest opponent counts; a friend found earlier stays offered.
+      if (message.opponentPlayerId !== state.rematchLookup || !message.playerId) return state;
+      if (state.rematchFriend === message.playerId) return state;
+      return { ...state, rematchFriend: message.playerId };
     case "invite_error":
       if (message.code === "FRIEND_BUSY" && state.sending) {
         return {

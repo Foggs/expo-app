@@ -424,6 +424,143 @@ describe("Game Center friends", () => {
   }, TEST_TIMEOUT_MS);
 });
 
+describe("Rematch after a regular match", () => {
+  /** Plays a room-code match between two game sessions and returns each side's opponent key. */
+  async function playMatch(host: Player, guest: Player) {
+    const hostGame = await Client.open(host.token);
+    const guestGame = await Client.open(guest.token);
+    hostGame.send({ type: "create_room" });
+    const { roomCode } = await hostGame.take("room_created");
+    guestGame.send({ type: "join_room", roomCode });
+    const [hostMatch, guestMatch] = await Promise.all([hostGame.take("match_found"), guestGame.take("match_found")]);
+    // The match ends; both players are back on the results screen.
+    await Promise.all([hostGame.close(), guestGame.close()]);
+    return {
+      hostSeesGuest: hostMatch.opponentPlayerId as string,
+      guestSeesHost: guestMatch.opponentPlayerId as string,
+    };
+  }
+
+  /** Consumes this friend's presence updates until one shows the given status. */
+  async function presenceBecomes(client: Client, friend: Player, status: string): Promise<void> {
+    while ((await client.presence(friend)) !== status) { /* keep reading */ }
+  }
+
+  async function lookUp(client: Client, opponentPlayerId: string): Promise<unknown> {
+    client.send({ type: "find_rematch_friend", opponentPlayerId });
+    const reply = await client.take("rematch_friend", (message) => message.opponentPlayerId === opponentPlayerId);
+    return reply.playerId;
+  }
+
+  it("names the opponent only when they are a visible mutual friend, and the invite starts a new match", async () => {
+    const [vera, walt, xena] = await Promise.all([
+      linkedDevice("T:_rematch-vera"),
+      linkedDevice("T:_rematch-walt"),
+      linkedDevice("T:_rematch-xena"),
+    ]);
+    const veraSocial = await Client.social(vera, [walt.gcId, xena.gcId]);
+    const waltSocial = await Client.social(walt, [vera.gcId]);
+    // Xena is on Vera's list but has not listed her back.
+    const xenaSocial = await Client.social(xena, []);
+    expect(await veraSocial.presence(walt)).toBe("online");
+
+    const veraWalt = await playMatch(vera, walt);
+    await presenceBecomes(veraSocial, walt, "online");
+    expect(await lookUp(veraSocial, veraWalt.hostSeesGuest)).toBe(walt.gcId);
+    expect(await lookUp(waltSocial, veraWalt.guestSeesHost)).toBe(vera.gcId);
+
+    // One-way friends and strangers are never named, even to the player who listed them.
+    const veraXena = await playMatch(vera, xena);
+    expect(await lookUp(veraSocial, veraXena.hostSeesGuest)).toBeNull();
+    expect(await lookUp(xenaSocial, veraXena.guestSeesHost)).toBeNull();
+    expect(await lookUp(waltSocial, veraXena.hostSeesGuest)).toBeNull();
+    expect(await lookUp(veraSocial, "f".repeat(64))).toBeNull();
+
+    // Tapping Rematch sends a normal invite; accepting reserves a room for a new match.
+    veraSocial.send({ type: "invite_friend", playerId: walt.gcId });
+    const sent = await veraSocial.take("invite_sent");
+    const received = await waltSocial.take("invite_received");
+    expect(received).toMatchObject({ inviteId: sent.inviteId, playerId: vera.gcId });
+    waltSocial.send({ type: "respond_invite", inviteId: received.inviteId, accept: true });
+    const [veraAccepted, waltAccepted] = await Promise.all([
+      veraSocial.take("invite_accepted"),
+      waltSocial.take("invite_accepted"),
+    ]);
+    expect(waltAccepted.roomCode).toBe(veraAccepted.roomCode);
+    const veraGame = await Client.open(vera.token);
+    const waltGame = await Client.open(walt.token);
+    veraGame.send({ type: "join_room", roomCode: veraAccepted.roomCode });
+    await veraGame.take("room_joined");
+    waltGame.send({ type: "join_room", roomCode: veraAccepted.roomCode });
+    const [rematch] = await Promise.all([veraGame.take("match_found"), waltGame.take("match_found")]);
+    expect(rematch).toMatchObject({ matchType: "friend", opponentPlayerId: veraWalt.hostSeesGuest });
+    await Promise.all([veraGame.close(), waltGame.close()]);
+
+    await Promise.all([veraSocial.close(), waltSocial.close(), xenaSocial.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  it("never names a friend who is hidden or blocked, and keeps the invite rate limit", async () => {
+    const [yara, zeke] = await Promise.all([linkedDevice("T:_rematch-yara"), linkedDevice("T:_rematch-zeke")]);
+    const yaraSocial = await Client.social(yara, [zeke.gcId]);
+    const zekeSocial = await Client.social(zeke, [yara.gcId]);
+    expect(await yaraSocial.presence(zeke)).toBe("online");
+    const { hostSeesGuest, guestSeesHost } = await playMatch(yara, zeke);
+    await presenceBecomes(yaraSocial, zeke, "online");
+    expect(await lookUp(yaraSocial, hostSeesGuest)).toBe(zeke.gcId);
+
+    // Appear Offline: the opponent is not revealed as a friend.
+    zekeSocial.send({ type: "set_visibility", visibility: "appear_offline" });
+    await zekeSocial.take("visibility_status", (message) => message.visibility === "appear_offline");
+    expect(await yaraSocial.presence(zeke)).toBe("offline");
+    expect(await lookUp(yaraSocial, hostSeesGuest)).toBeNull();
+    zekeSocial.send({ type: "set_visibility", visibility: "visible" });
+    await zekeSocial.take("visibility_status", (message) => message.visibility === "visible");
+    expect(await yaraSocial.presence(zeke)).toBe("online");
+
+    // Rematch invites count toward the normal limit (3 per minute in these tests).
+    for (let i = 0; i < INVITES_PER_MINUTE; i++) {
+      yaraSocial.send({ type: "invite_friend", playerId: zeke.gcId });
+      const sent = await yaraSocial.take("invite_sent");
+      yaraSocial.send({ type: "cancel_invite", inviteId: sent.inviteId });
+      await yaraSocial.take("invite_closed");
+    }
+    yaraSocial.send({ type: "invite_friend", playerId: zeke.gcId });
+    expect(await yaraSocial.take("invite_error")).toMatchObject({ code: "RATE_LIMITED" });
+
+    // After a block neither side is named, in either direction, even after reloading the list.
+    const blocked = await api("POST", "/api/blocks", { blockedPlayerId: guestSeesHost }, zeke.token);
+    expect(blocked.status).toBe(201);
+    await Promise.all([yaraSocial.take("friend_removed"), zekeSocial.take("friend_removed")]);
+    expect(await lookUp(yaraSocial, hostSeesGuest)).toBeNull();
+    expect(await lookUp(zekeSocial, guestSeesHost)).toBeNull();
+    await yaraSocial.uploadFriends([zeke.gcId]);
+    expect(await lookUp(yaraSocial, hostSeesGuest)).toBeNull();
+
+    await Promise.all([yaraSocial.close(), zekeSocial.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  it("answers nothing useful without a loaded friend list and limits lookups", async () => {
+    const [abe, bea] = await Promise.all([linkedDevice("T:_rematch-abe"), linkedDevice("T:_rematch-bea")]);
+    const beaSocial = await Client.social(bea, [abe.gcId]);
+    const abeSocial = await Client.open(abe.token);
+    const { hostSeesGuest } = await playMatch(abe, bea);
+    // Abe has not uploaded a friend list yet.
+    expect(await lookUp(abeSocial, hostSeesGuest)).toBeNull();
+    await abeSocial.uploadFriends([bea.gcId]);
+    expect(await lookUp(abeSocial, hostSeesGuest)).toBe(bea.gcId);
+
+    // Malformed opponent keys are rejected by the message schema.
+    abeSocial.send({ type: "find_rematch_friend", opponentPlayerId: bea.gcId });
+    expect(await abeSocial.quiet("rematch_friend")).toEqual([]);
+
+    // The default limit is 20 lookups per minute per connection; the two above count.
+    for (let i = 0; i < 18; i++) expect(await lookUp(abeSocial, hostSeesGuest)).toBe(bea.gcId);
+    expect(await lookUp(abeSocial, hostSeesGuest)).toBeNull();
+
+    await Promise.all([abeSocial.close(), beaSocial.close()]);
+  }, TEST_TIMEOUT_MS);
+});
+
 describe("Friend visibility", () => {
   async function setVisibility(client: Client, visibility: string): Promise<void> {
     client.send({ type: "set_visibility", visibility });

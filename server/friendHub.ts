@@ -35,12 +35,15 @@ export type FriendHubOptions = {
   friendListUploadsPerMinute?: number;
   /** Visibility changes one connection may send per minute. Defaults to 10. */
   visibilityChangesPerMinute?: number;
+  /** Rematch lookups (is my last opponent a friend?) one connection may send per minute. Defaults to 20. */
+  rematchLookupsPerMinute?: number;
 };
 
 const DEFAULT_INVITE_TTL_MS = 30_000;
 const DEFAULT_INVITES_PER_MINUTE = 5;
 const DEFAULT_FRIEND_UPLOADS_PER_MINUTE = 6;
 const DEFAULT_VISIBILITY_CHANGES_PER_MINUTE = 10;
+const DEFAULT_REMATCH_LOOKUPS_PER_MINUTE = 20;
 const RATE_WINDOW_MS = 60_000;
 const DO_NOT_DISTURB_MESSAGE = "Your friend has Do Not Disturb on and isn't taking invites right now. Try again later.";
 
@@ -62,6 +65,7 @@ export interface SocialConnection {
   friendListVersion: number;
   friendUploadTimes: number[];
   visibilityChangeTimes: number[];
+  rematchLookupTimes: number[];
 }
 
 type Invite = {
@@ -95,6 +99,7 @@ export function createFriendHub(deps: FriendHubDeps, options: FriendHubOptions =
   const invitesPerMinute = options.invitesPerMinute ?? DEFAULT_INVITES_PER_MINUTE;
   const uploadsPerMinute = options.friendListUploadsPerMinute ?? DEFAULT_FRIEND_UPLOADS_PER_MINUTE;
   const visibilityChangesPerMinute = options.visibilityChangesPerMinute ?? DEFAULT_VISIBILITY_CHANGES_PER_MINUTE;
+  const rematchLookupsPerMinute = options.rematchLookupsPerMinute ?? DEFAULT_REMATCH_LOOKUPS_PER_MINUTE;
 
   const invites = new Map<string, Invite>();
   const inviteTimesByAccount = new Map<string, number[]>();
@@ -342,6 +347,51 @@ export function createFriendHub(deps: FriendHubDeps, options: FriendHubOptions =
     });
   }
 
+  /**
+   * After a match, tells the player whether their opponent (by the account
+   * key the match reported) is one of their Game Center friends, so the
+   * results screen can offer a one-tap rematch invite.
+   *
+   * The friend's Game Center ID is returned only when the opponent is in this
+   * player's own uploaded list, lists them back, is not hiding (Appear
+   * Offline) and is not blocked either way. Every other case, including rate
+   * limiting, answers with a null ID, so the reply never reveals who a
+   * stranger or a hidden friend is.
+   */
+  async function findRematchFriend(conn: SocialConnection, opponentKey: string): Promise<void> {
+    const reply = (playerId: string | null) => {
+      if (isLive(conn)) deps.send(conn, { type: "rematch_friend", opponentPlayerId: opponentKey, playerId });
+    };
+    if (!withinLimit(conn.rematchLookupTimes, rematchLookupsPerMinute) || !conn.gameCenterPlayerId || !conn.friendIds) {
+      reply(null);
+      return;
+    }
+    let match: [string, Pick<FriendAccount, "playerKey" | "aliasKeys">] | null = null;
+    for (const entry of conn.visibleFriends) {
+      const friend = entry[1];
+      if (friend.playerKey === opponentKey || friend.aliasKeys.includes(opponentKey)) {
+        match = entry;
+        break;
+      }
+    }
+    if (!match || statusFor(conn, match[1].playerKey) === "offline") {
+      reply(null);
+      return;
+    }
+    const [gameCenterId, friend] = match;
+    let blocked: boolean;
+    try {
+      blocked = await deps.storage.arePlayersBlocked(conn.playerKeys, friend.aliasKeys);
+    } catch (error) {
+      console.error("Could not check blocks for a rematch:", error instanceof Error ? error.message : error);
+      blocked = true;
+    }
+    // A block or a change of visibility may have landed while blocks were checked.
+    const stillVisible = conn.visibleFriends.get(gameCenterId)?.playerKey === friend.playerKey
+      && statusFor(conn, friend.playerKey) !== "offline";
+    reply(!blocked && stillVisible ? gameCenterId : null);
+  }
+
   async function respondToInvite(conn: SocialConnection, inviteId: string, accept: boolean): Promise<void> {
     const invite = invites.get(inviteId);
     if (!invite || invite.toKey !== conn.sessionKey || !conn.friendIds) {
@@ -493,6 +543,7 @@ export function createFriendHub(deps: FriendHubDeps, options: FriendHubOptions =
   return {
     setFriends,
     inviteFriend,
+    findRematchFriend,
     respondToInvite,
     cancelInvite,
     setVisibility,
@@ -512,6 +563,7 @@ export function initialSocialState(): Pick<
   | "friendListVersion"
   | "friendUploadTimes"
   | "visibilityChangeTimes"
+  | "rematchLookupTimes"
 > {
   return {
     gameCenterPlayerId: null,
@@ -521,5 +573,6 @@ export function initialSocialState(): Pick<
     friendListVersion: 0,
     friendUploadTimes: [],
     visibilityChangeTimes: [],
+    rematchLookupTimes: [],
   };
 }
