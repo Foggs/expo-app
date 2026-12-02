@@ -15,6 +15,7 @@ import ResultsRoundGallery from "@/components/ResultsRoundGallery";
 import ResultsStatsCard from "@/components/ResultsStatsCard";
 import ContentSafetyActions from "@/components/ContentSafetyActions";
 import { useSocial } from "@/contexts/SocialContext";
+import { resultsMayClose } from "@/lib/social/inviteMatchGuard";
 import { useScreenPadding } from "@/hooks/useScreenPadding";
 import { useThemeColors } from "@/hooks/useThemeColors";
 import {
@@ -63,8 +64,9 @@ export default function ResultsScreen() {
 
   usePreventRemove(preventBack, ({ data, repeat }) => {
     // Never pop back into a completed game. Intentional replacements (Home,
-    // Play Again, accepted rematch, or the empty-results redirect) may leave.
-    if (data.action.type === "REPLACE") {
+    // Play Again, or the empty-results redirect) may leave, and so may an
+    // accepted invite, which returns to home to start its match.
+    if (resultsMayClose({ actionType: data.action.type, inviteAccepted: social.acceptedRoom !== null })) {
       setPreventBack(false);
       repeat();
     }

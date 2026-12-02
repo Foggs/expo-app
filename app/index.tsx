@@ -19,11 +19,11 @@ import HomeHero from "@/components/HomeHero";
 import HomeHowToPlayModal from "@/components/HomeHowToPlayModal";
 import { HomePlayActions, HomeSecondaryActions } from "@/components/HomePrimaryActions";
 import InviteMatchModal from "@/components/InviteMatchModal";
-import { INVITE_MATCH_TIMEOUT_MS, inviteMatchFailure } from "@/lib/social/inviteMatchGuard";
+import { INVITE_MATCH_TIMEOUT_MS, inviteMatchProgress } from "@/lib/social/inviteMatchGuard";
 import MatchmakingModal from "@/components/MatchmakingModal";
 import { usePlayerIdentity } from "@/contexts/PlayerIdentityContext";
 import { useSocial } from "@/contexts/SocialContext";
-import { useGameWebSocket } from "@/contexts/WebSocketContext";
+import { type MatchInfo, useGameWebSocket } from "@/contexts/WebSocketContext";
 import { useScreenPadding } from "@/hooks/useScreenPadding";
 import { describeGameCenterStatus } from "@/lib/social/friendsAvailability";
 import { useThemeColors } from "@/hooks/useThemeColors";
@@ -52,15 +52,16 @@ export default function HomeScreen() {
   const playerIdentity = usePlayerIdentity();
   const { acceptedRoom, consumeAcceptedRoom, clearRematchFriend, nameFor, availability } = useSocial();
   /** Set while joining the room reserved by an accepted friend invite. */
-  const [inviteMatch, setInviteMatch] = useState<{ friendName: string } | null>(null);
-  /** Why joining the invited match stopped, when the server gave no reason. */
+  const [inviteMatch, setInviteMatch] = useState<{ friendName: string; startedAt: number } | null>(null);
   const inviteMatchActiveRef = useRef(false);
+  /** Why joining the invited match stopped; shown with a Close button. */
   const [inviteMatchFailureMessage, setInviteMatchFailureMessage] = useState<string | null>(null);
 
   const {
     setCallbacks,
     matchStatus,
     flowState,
+    matchInfo,
     retryDelayMs,
     connect,
     disconnect,
@@ -81,39 +82,45 @@ export default function HomeScreen() {
   const isFriendFlowActive = friendRoomStatus !== "idle";
   const showFriendsModal = (isFriendsModalOpen || isFriendFlowActive) && !inviteMatch;
 
+  const openMatch = useCallback(
+    (info: MatchInfo) => {
+      if (navigatedRef.current) return;
+      navigatedRef.current = true;
+      // Only a match started from an invite can be rematched with one tap.
+      if (!inviteMatchActiveRef.current) clearRematchFriend();
+      inviteMatchActiveRef.current = false;
+      setInviteMatch(null);
+      setInviteMatchFailureMessage(null);
+      setIsFriendsModalOpen(false);
+      setFriendRoomInput("");
+      if (info.matchType === "friend") {
+        requestGameState();
+      }
+      notifySuccess();
+      router.push({
+        pathname: "/game",
+        params: {
+          gameId: info.gameId,
+          playerRole: info.playerRole,
+          opponentName: info.opponentName,
+          opponentPlayerId: info.opponentPlayerId,
+        },
+      });
+    },
+    [requestGameState, clearRematchFriend],
+  );
+
   // Registered whenever home is in front; the game screen registers its own
   // while it is open and clears them when it closes.
   useEffect(() => {
     if (!isFocused) return;
     setCallbacks({
-      onMatchFound: (info) => {
-        if (navigatedRef.current) return;
-        navigatedRef.current = true;
-        // Only a match started from an invite can be rematched with one tap.
-        if (!inviteMatchActiveRef.current) clearRematchFriend();
-        inviteMatchActiveRef.current = false;
-        setInviteMatch(null);
-        setIsFriendsModalOpen(false);
-        setFriendRoomInput("");
-        if (info.matchType === "friend") {
-          requestGameState();
-        }
-        notifySuccess();
-        router.push({
-          pathname: "/game",
-          params: {
-            gameId: info.gameId,
-            playerRole: info.playerRole,
-            opponentName: info.opponentName,
-            opponentPlayerId: info.opponentPlayerId,
-          },
-        });
-      },
+      onMatchFound: openMatch,
       onError: (message) => {
         console.warn("WebSocket error:", message);
       },
     });
-  }, [isFocused, requestGameState, setCallbacks, clearRematchFriend]);
+  }, [isFocused, openMatch, setCallbacks]);
 
   useEffect(() => () => setCallbacks({}), [setCallbacks]);
 
@@ -127,32 +134,48 @@ export default function HomeScreen() {
     clearFriendRoomError();
     setInviteMatchFailureMessage(null);
     inviteMatchActiveRef.current = true;
-    setInviteMatch({ friendName: nameFor(acceptedRoom.playerId) });
+    setInviteMatch({ friendName: nameFor(acceptedRoom.playerId), startedAt: Date.now() });
     joinFriendRoom(acceptedRoom.roomCode);
   }, [isFocused, acceptedRoom, consumeAcceptedRoom, clearFriendRoomError, joinFriendRoom, nameFor]);
 
-  // Never leave "Starting match" up forever: stop on a failed connection or
-  // when the friend does not arrive in time.
+  // Never leave "Starting match" up forever: stop on a room error, a failed
+  // connection, or when the match has not started in time.
   useEffect(() => {
-    if (!inviteMatch || inviteMatchFailureMessage || friendRoomError) return;
-    const startedAt = Date.now();
-    const fail = () => {
-      const message = inviteMatchFailure({
+    if (!inviteMatch || inviteMatchFailureMessage) return;
+    const check = () => {
+      const progress = inviteMatchProgress({
         flowState,
-        roomError: null,
-        elapsedMs: Date.now() - startedAt >= INVITE_MATCH_TIMEOUT_MS ? INVITE_MATCH_TIMEOUT_MS : 0,
+        roomStatus: friendRoomStatus,
+        roomError: friendRoomError,
+        elapsedMs: Date.now() - inviteMatch.startedAt,
       });
-      if (!message) return;
-      leaveFriendRoom();
-      setInviteMatchFailureMessage(message);
+      if (progress.kind === "started") {
+        // The server paired us but no match callback reached home (e.g. a
+        // closing screen cleared it): open the game from the match details.
+        if (matchInfo) openMatch(matchInfo);
+        return true;
+      }
+      if (progress.kind === "failed") {
+        leaveFriendRoom();
+        setInviteMatchFailureMessage(progress.message);
+        return true;
+      }
+      return false;
     };
-    if (inviteMatchFailure({ flowState, roomError: null, elapsedMs: 0 })) {
-      fail();
-      return;
-    }
-    const timer = setTimeout(fail, INVITE_MATCH_TIMEOUT_MS);
+    if (check()) return;
+    const remainingMs = inviteMatch.startedAt + INVITE_MATCH_TIMEOUT_MS - Date.now();
+    const timer = setTimeout(check, Math.max(0, remainingMs));
     return () => clearTimeout(timer);
-  }, [inviteMatch, inviteMatchFailureMessage, friendRoomError, flowState, leaveFriendRoom]);
+  }, [
+    inviteMatch,
+    inviteMatchFailureMessage,
+    friendRoomError,
+    friendRoomStatus,
+    flowState,
+    matchInfo,
+    leaveFriendRoom,
+    openMatch,
+  ]);
 
   const handleCancelInviteMatch = useCallback(() => {
     impactLight();
@@ -451,7 +474,7 @@ export default function HomeScreen() {
           visible={inviteMatch !== null}
           colors={colors}
           friendName={inviteMatch?.friendName ?? "your friend"}
-          error={inviteMatch ? inviteMatchFailureMessage ?? (friendRoomStatus === "idle" ? friendRoomError : null) : null}
+          error={inviteMatch ? inviteMatchFailureMessage : null}
           onCancel={handleCancelInviteMatch}
         />
       )}
