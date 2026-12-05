@@ -61,6 +61,11 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
     message: z.string(),
   }),
   z.object({
+    type: z.literal("room_resumed"),
+    roomCode: z.string(),
+    expiresInMs: z.number().nonnegative(),
+  }),
+  z.object({
     type: z.literal("room_error"),
     message: z.string(),
     code: z
@@ -69,6 +74,7 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
         "ROOM_NOT_FOUND",
         "ROOM_FULL",
         "ROOM_EXPIRED",
+        "HOST_RECONNECTING",
         "STATE_BLOCKED",
         "RATE_LIMITED",
       ])

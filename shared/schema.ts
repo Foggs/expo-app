@@ -232,6 +232,16 @@ export const wsClientMessageSchema = z.discriminatedUnion("type", [
       }),
   }).strict(),
   z.object({ type: z.literal("leave_room") }).strict(),
+  /** After a dropped connection: the host takes back the room code they created. */
+  z.object({
+    type: z.literal("resume_room"),
+    roomCode: z
+      .string()
+      .transform((value) => normalizeRoomCode(value))
+      .refine((value) => isValidRoomCode(value), {
+        error: "Invalid room code",
+      }),
+  }).strict(),
   z.object({
     type: z.literal("draw_stroke"),
     stroke: z.object({
@@ -312,6 +322,8 @@ export type WsServerMessage =
    * the room with the same code, whose time was reset to expiresInMs.
    */
   | { type: "room_reopened"; roomCode: string; expiresInMs: number; message: string }
+  /** The host reconnected in time and is back in their room, with expiresInMs left on the code. */
+  | { type: "room_resumed"; roomCode: string; expiresInMs: number }
   | {
       type: "room_error";
       message: string;
@@ -320,6 +332,7 @@ export type WsServerMessage =
         | "ROOM_NOT_FOUND"
         | "ROOM_FULL"
         | "ROOM_EXPIRED"
+        | "HOST_RECONNECTING"
         | "STATE_BLOCKED"
         | "RATE_LIMITED";
     }

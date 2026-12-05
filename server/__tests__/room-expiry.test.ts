@@ -4,7 +4,11 @@ import express from "express";
 import type { Pool } from "pg";
 import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
+import {
+  HOST_RECONNECTING_MESSAGE,
+  ROOM_EXPIRED_WAITING_MESSAGE,
+  ROOM_LOST_ON_DISCONNECT_MESSAGE,
+} from "@shared/friendRoom";
 import { createGameCenterVerifier } from "../gameCenterVerifier";
 import { startIsolatedDatabase, type IsolatedDatabase } from "./support/realServer";
 import {
@@ -28,6 +32,11 @@ const ROOM_CLEANUP_INTERVAL_MS = 200;
 const EARLY_CHECK_MS = 600;
 /** Cleanup that never runs during a test, so only a late join can find the expired room. */
 const NO_CLEANUP_INTERVAL_MS = 10 * 60_000;
+/** Reconnect tests: a code that outlives the test, held briefly after its host drops. */
+const RECONNECT_ROOM_TTL_MS = 30_000;
+const HOST_RECONNECT_GRACE_MS = 3_000;
+/** Long enough for several cleanup runs, well inside the reconnect window. */
+const BRIEF_DROP_MS = 600;
 
 type ServerMessage = { type: string; [key: string]: unknown };
 
@@ -110,6 +119,15 @@ class Client {
     return this.inbox.filter((message) => message.type === type);
   }
 
+  /** Loses the connection without saying goodbye, as when a phone switches networks. */
+  async drop(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return;
+    await new Promise<void>((resolveClose) => {
+      this.ws.once("close", () => resolveClose());
+      this.ws.terminate();
+    });
+  }
+
   async close(): Promise<void> {
     if (this.ws.readyState === WebSocket.CLOSED) return;
     await new Promise<void>((resolveClose) => {
@@ -128,13 +146,21 @@ async function stopWebSocket(): Promise<void> {
 }
 
 /** (Re)starts the WebSocket server on the shared HTTP server with short room lifetimes. */
-async function startWebSocket(roomCleanupIntervalMs: number): Promise<void> {
+async function startWebSocket(
+  roomCleanupIntervalMs: number,
+  overrides: Parameters<WebSocketModule["setupWebSocket"]>[1] = {},
+): Promise<void> {
   await stopWebSocket();
   wss = setupWebSocket(httpServer, {
     friendRoomTtlMs: FRIEND_ROOM_TTL_MS,
     inviteRoomTtlMs: INVITE_ROOM_TTL_MS,
     roomCleanupIntervalMs,
+    ...overrides,
   });
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolveWait) => setTimeout(resolveWait, ms));
 }
 
 beforeAll(async () => {
@@ -320,6 +346,143 @@ describe("Friend room expiry", () => {
       await Promise.all([host.take("match_found"), lateFriend.take("match_found")]);
 
       await Promise.all([host.close(), lateFriend.close()]);
+    }, TEST_TIMEOUT_MS);
+  });
+
+  describe("when the host's connection drops", () => {
+    beforeAll(() =>
+      startWebSocket(ROOM_CLEANUP_INTERVAL_MS, {
+        friendRoomTtlMs: RECONNECT_ROOM_TTL_MS,
+        hostReconnectGraceMs: HOST_RECONNECT_GRACE_MS,
+      }),
+    );
+
+    it("keeps the code for a host who reconnects in time, and tells a friend meanwhile", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      await host.drop();
+
+      // Several cleanup runs pass while the host is away.
+      await wait(BRIEF_DROP_MS);
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toEqual({
+        type: "room_error",
+        message: HOST_RECONNECTING_MESSAGE,
+        code: "HOST_RECONNECTING",
+      });
+
+      // Somebody else cannot take the room over.
+      const stranger = await Client.open(newDeviceToken());
+      stranger.send({ type: "resume_room", roomCode });
+      expect(await stranger.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      const returned = await Client.open(hostToken);
+      returned.send({ type: "resume_room", roomCode });
+      const resumed = await returned.take("room_resumed");
+      expect(resumed.roomCode).toBe(roomCode);
+      // The code keeps the time it had left, not a fresh lifetime.
+      expect(resumed.expiresInMs).toBeGreaterThan(0);
+      expect(resumed.expiresInMs).toBeLessThanOrEqual(RECONNECT_ROOM_TTL_MS - BRIEF_DROP_MS);
+
+      // Well past the reconnect window, the room is still the host's.
+      await wait(HOST_RECONNECT_GRACE_MS + 2 * ROOM_CLEANUP_INTERVAL_MS);
+      expect(returned.received("room_error")).toEqual([]);
+      friend.send({ type: "join_room", roomCode });
+      await Promise.all([returned.take("match_found"), friend.take("match_found")]);
+
+      await Promise.all([returned.close(), friend.close(), stranger.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("lets the host take the code back before the server notices the old connection is gone", async () => {
+      const hostToken = newDeviceToken();
+      const oldConnection = await Client.open(hostToken);
+      oldConnection.send({ type: "create_room" });
+      const roomCode = (await oldConnection.take("room_created")).roomCode as string;
+
+      const newConnection = await Client.open(hostToken);
+      newConnection.send({ type: "resume_room", roomCode });
+      expect((await newConnection.take("room_resumed")).roomCode).toBe(roomCode);
+
+      // The old connection finally closes; the room stays with the new one.
+      await oldConnection.drop();
+      await wait(HOST_RECONNECT_GRACE_MS + 2 * ROOM_CLEANUP_INTERVAL_MS);
+      expect(newConnection.received("room_error")).toEqual([]);
+
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      await Promise.all([newConnection.take("match_found"), friend.take("match_found")]);
+
+      await Promise.all([newConnection.close(), friend.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("closes the room when the host does not return in time", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      await host.drop();
+
+      await wait(HOST_RECONNECT_GRACE_MS + 2 * ROOM_CLEANUP_INTERVAL_MS);
+
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ message: "Room not found.", code: "ROOM_NOT_FOUND" });
+
+      const lateHost = await Client.open(hostToken);
+      lateHost.send({ type: "resume_room", roomCode });
+      expect(await lateHost.take("room_error")).toEqual({
+        type: "room_error",
+        message: ROOM_LOST_ON_DISCONNECT_MESSAGE,
+        code: "ROOM_NOT_FOUND",
+      });
+
+      await Promise.all([friend.close(), lateHost.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("closes the room straight away when the host leaves on purpose", async () => {
+      const host = await Client.open(newDeviceToken());
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      host.send({ type: "leave_room" });
+      await host.close();
+
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      await friend.close();
+    }, TEST_TIMEOUT_MS);
+  });
+
+  describe("when the host's reconnect window ends before cleanup runs", () => {
+    beforeAll(() =>
+      startWebSocket(NO_CLEANUP_INTERVAL_MS, {
+        friendRoomTtlMs: RECONNECT_ROOM_TTL_MS,
+        hostReconnectGraceMs: HOST_RECONNECT_GRACE_MS,
+      }),
+    );
+
+    it("still refuses both the friend and the returning host", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      await host.drop();
+
+      await wait(HOST_RECONNECT_GRACE_MS + 300);
+
+      const lateHost = await Client.open(hostToken);
+      lateHost.send({ type: "resume_room", roomCode });
+      expect(await lateHost.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      await Promise.all([friend.close(), lateHost.close()]);
     }, TEST_TIMEOUT_MS);
   });
 });

@@ -59,7 +59,9 @@ export default function FriendsMatchModal({
   gameCenter,
 }: FriendsMatchModalProps) {
   const isLoading = status === "creating" || status === "joining";
-  const isWaiting = status === "waiting_for_friend";
+  // Reconnecting keeps the code on screen: it still works once we are back.
+  const isReconnecting = status === "reconnecting";
+  const isWaiting = status === "waiting_for_friend" || isReconnecting;
   // The code this player was sharing stopped working: offer a fresh one.
   const codeExpired = roomError === ROOM_EXPIRED_WAITING_MESSAGE;
   const createLabel = codeExpired ? "Create New Invite Code" : "Create Invite Code";
@@ -264,9 +266,18 @@ export default function FriendsMatchModal({
               </View>
             </View>
 
-            <Text style={[styles.waitingText, { color: colors.textSecondary }]}>
-              Waiting for your friend to join...
-            </Text>
+            {isReconnecting ? (
+              <View style={styles.reconnectingRow} accessibilityRole="alert">
+                <ActivityIndicator size="small" color={colors.tint} />
+                <Text style={[styles.waitingText, styles.reconnectingText, { color: colors.textSecondary }]}>
+                  Connection dropped. Reconnecting — your code still works...
+                </Text>
+              </View>
+            ) : (
+              <Text style={[styles.waitingText, { color: colors.textSecondary }]}>
+                Waiting for your friend to join...
+              </Text>
+            )}
           </>
         ) : !isWaiting ? (
           <>
@@ -418,6 +429,15 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontFamily: "Inter_500Medium",
     fontVariant: ["tabular-nums"],
+  },
+  reconnectingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  reconnectingText: {
+    flexShrink: 1,
   },
   waitingText: {
     fontSize: 13,

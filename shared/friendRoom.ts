@@ -44,3 +44,17 @@ export function describeRoomTimeLeft(msLeft: number): { text: string; accessibil
       : `Code expires in about ${spokenMinutes} ${spokenMinutes === 1 ? "minute" : "minutes"}`;
   return { text, accessibilityLabel };
 }
+
+/**
+ * How long a room code keeps working after its host's connection drops, so a
+ * host who switches apps or networks can reconnect and keep the same code.
+ */
+export const HOST_RECONNECT_GRACE_MS = 30_000;
+
+/** Told to a friend who tries the code while its host is reconnecting. */
+export const HOST_RECONNECTING_MESSAGE =
+  "Your friend's connection dropped and they're reconnecting. Try the code again in a few seconds.";
+
+/** Told to a host whose connection stayed down too long to keep their code. */
+export const ROOM_LOST_ON_DISCONNECT_MESSAGE =
+  "Connection lost while in friend room. Create a new code to play with your friend.";

@@ -6,6 +6,9 @@ import {
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
   ROOM_EXPIRED_WAITING_MESSAGE,
+  HOST_RECONNECT_GRACE_MS,
+  HOST_RECONNECTING_MESSAGE,
+  ROOM_LOST_ON_DISCONNECT_MESSAGE,
   isValidRoomCode,
 } from "@shared/friendRoom";
 import { storage, type PlayerIdentity } from "./storage";
@@ -87,6 +90,13 @@ interface FriendRoom {
   guestId: string | null;
   /** Set for invite rooms: only these accounts may join. */
   allowedPlayerKeys: string[] | null;
+  /**
+   * The player who created a room code. Only code rooms have one, and only
+   * this player may take the room back after their connection drops.
+   */
+  hostPlayerKey: string | null;
+  /** While the host is reconnecting: when the room closes if they have not returned. */
+  hostReconnectDeadline: number | null;
   createdAt: number;
   expiresAt: number;
 }
@@ -121,6 +131,8 @@ const friendHubDeps: FriendHubDeps = {
       hostId: null,
       guestId: null,
       allowedPlayerKeys: [firstPlayerKey, secondPlayerKey],
+      hostPlayerKey: null,
+      hostReconnectDeadline: null,
       createdAt: now,
       expiresAt: now + inviteRoomTtlMs,
     });
@@ -134,6 +146,7 @@ let matchmakingTimer: ReturnType<typeof setInterval> | null = null;
 let roomCleanupTimer: ReturnType<typeof setInterval> | null = null;
 let friendRoomTtlMs = DEFAULT_FRIEND_ROOM_TTL_MS;
 let inviteRoomTtlMs = DEFAULT_INVITE_ROOM_TTL_MS;
+let hostReconnectGraceMs = HOST_RECONNECT_GRACE_MS;
 
 function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).substr(2, 9);
@@ -400,7 +413,34 @@ function reopenFriendRoomForHost(room: FriendRoom, message: string): void {
   });
 }
 
-function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void {
+/**
+ * Whether a room whose host just lost their connection should wait for them
+ * to come back: only a code room still waiting for a friend, with time left.
+ */
+function canHoldFriendRoomForHost(room: FriendRoom): boolean {
+  return (
+    hostReconnectGraceMs > 0 &&
+    room.hostPlayerKey !== null &&
+    room.guestId === null &&
+    Date.now() <= room.expiresAt
+  );
+}
+
+/** Keeps the room code working for a while so its host can reconnect and resume it. */
+function holdFriendRoomForHost(room: FriendRoom): void {
+  if (room.hostReconnectDeadline !== null) return;
+  room.hostReconnectDeadline = Date.now() + hostReconnectGraceMs;
+}
+
+function isPastHostReconnectDeadline(room: FriendRoom, now: number): boolean {
+  return room.hostReconnectDeadline !== null && now > room.hostReconnectDeadline;
+}
+
+/**
+ * `connectionLost` is set when the player's connection dropped rather than
+ * them choosing to leave: a host's code room then waits for them to return.
+ */
+function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true, connectionLost = false): void {
   const roomCode = conn.friendRoomCode;
   if (!roomCode) return;
 
@@ -410,6 +450,10 @@ function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void
   if (!room) return;
 
   if (room.hostId === conn.id) {
+    if (connectionLost && canHoldFriendRoomForHost(room)) {
+      holdFriendRoomForHost(room);
+      return;
+    }
     if (room.guestId) {
       const guestConn = connections.get(room.guestId);
       if (guestConn) {
@@ -484,7 +528,7 @@ function cleanupConnection(connId: string): void {
   if (!conn) return;
 
   removeFromQueue(connId);
-  leaveFriendRoom(conn, true);
+  leaveFriendRoom(conn, true, true);
   abandonGame(conn, true);
 
   connections.delete(connId);
@@ -653,6 +697,8 @@ function handleCreateRoom(conn: PlayerConnection): void {
     hostId: conn.id,
     guestId: null,
     allowedPlayerKeys: null,
+    hostPlayerKey: conn.sessionKey,
+    hostReconnectDeadline: null,
     createdAt: now,
     expiresAt: now + friendRoomTtlMs,
   };
@@ -746,7 +792,29 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
     return;
   }
 
+  if (isPastHostReconnectDeadline(room, Date.now())) {
+    // The host did not come back in time; cleanup just has not run yet.
+    removeFriendRoom(roomCode);
+    sendMessage(conn, {
+      type: "room_error",
+      message: "Room not found.",
+      code: "ROOM_NOT_FOUND",
+    });
+    return;
+  }
+
   const hostConn = getOpenConnection(room.hostId);
+  if (!hostConn && canHoldFriendRoomForHost(room)) {
+    // The host's connection dropped (or is dropping): the code still works
+    // once they reconnect, so tell the friend to try again shortly.
+    holdFriendRoomForHost(room);
+    sendMessage(conn, {
+      type: "room_error",
+      message: HOST_RECONNECTING_MESSAGE,
+      code: "HOST_RECONNECTING",
+    });
+    return;
+  }
   if (!hostConn) {
     removeFriendRoom(roomCode);
     sendMessage(conn, {
@@ -805,6 +873,65 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
       });
     }
   }
+}
+
+/**
+ * A host whose connection dropped takes back the room code they created, so
+ * the code they already shared keeps working. Also covers a host whose old
+ * connection the server still thinks is open (it can take minutes to notice).
+ */
+async function handleResumeRoom(conn: PlayerConnection, roomCode: string): Promise<void> {
+  if (conn.gameId) {
+    sendMessage(conn, {
+      type: "room_error",
+      message: "Already in a game.",
+      code: "ALREADY_IN_GAME",
+    });
+    return;
+  }
+
+  const now = Date.now();
+  const room = friendRooms.get(roomCode);
+  const isRoomHost =
+    room !== undefined &&
+    room.hostPlayerKey !== null &&
+    (room.hostPlayerKey === conn.sessionKey || conn.playerKeys.includes(room.hostPlayerKey));
+  if (!room || !isRoomHost || room.guestId !== null || isPastHostReconnectDeadline(room, now)) {
+    if (room && isRoomHost && isPastHostReconnectDeadline(room, now)) removeFriendRoom(roomCode);
+    sendMessage(conn, {
+      type: "room_error",
+      message: ROOM_LOST_ON_DISCONNECT_MESSAGE,
+      code: "ROOM_NOT_FOUND",
+    });
+    return;
+  }
+
+  removeFromQueue(conn.id);
+  if (conn.friendRoomCode && conn.friendRoomCode !== roomCode) {
+    leaveFriendRoom(conn, true);
+  }
+
+  if (now > room.expiresAt) {
+    expireFriendRoom(roomCode, conn.id);
+    sendMessage(conn, {
+      type: "room_error",
+      message: ROOM_EXPIRED_WAITING_MESSAGE,
+      code: "ROOM_EXPIRED",
+    });
+    return;
+  }
+
+  const previousHost = room.hostId ? connections.get(room.hostId) : undefined;
+  if (previousHost && previousHost.id !== conn.id) {
+    // The old connection no longer speaks for this room; when it finally
+    // closes, its cleanup must not close the room again.
+    clearFriendRoomCode(previousHost, roomCode);
+  }
+  room.hostId = conn.id;
+  room.hostReconnectDeadline = null;
+  conn.friendRoomCode = roomCode;
+
+  sendMessage(conn, { type: "room_resumed", roomCode, expiresInMs: room.expiresAt - now });
 }
 
 function handleLeaveRoom(conn: PlayerConnection): void {
@@ -1127,6 +1254,10 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
       withLock(roomLocks, msg.roomCode, () => handleJoinRoom(conn, msg.roomCode));
       break;
 
+    case "resume_room":
+      withLock(roomLocks, msg.roomCode, () => handleResumeRoom(conn, msg.roomCode));
+      break;
+
     case "leave_room":
       handleLeaveRoom(conn);
       break;
@@ -1260,11 +1391,14 @@ export type WebSocketOptions = FriendHubOptions & {
   inviteRoomTtlMs?: number;
   /** How often expired rooms are closed. Defaults to 60 s. */
   roomCleanupIntervalMs?: number;
+  /** How long a room code waits for its host to reconnect after a dropped connection. Defaults to 30 s. */
+  hostReconnectGraceMs?: number;
 };
 
 export function setupWebSocket(server: Server, options: WebSocketOptions = {}): WebSocketServer {
   friendRoomTtlMs = options.friendRoomTtlMs ?? DEFAULT_FRIEND_ROOM_TTL_MS;
   inviteRoomTtlMs = options.inviteRoomTtlMs ?? DEFAULT_INVITE_ROOM_TTL_MS;
+  hostReconnectGraceMs = options.hostReconnectGraceMs ?? HOST_RECONNECT_GRACE_MS;
   const roomCleanupIntervalMs = options.roomCleanupIntervalMs ?? DEFAULT_ROOM_CLEANUP_INTERVAL_MS;
   friendHub.closeAll();
   friendHub = createFriendHub(friendHubDeps, options);
@@ -1339,12 +1473,24 @@ export function setupWebSocket(server: Server, options: WebSocketOptions = {}): 
     }
 
     for (const [roomCode, room] of friendRooms) {
+      if (room.hostReconnectDeadline !== null) {
+        // Nobody is in the room to tell; the host hears when they reconnect.
+        if (now > room.hostReconnectDeadline || now > room.expiresAt) {
+          removeFriendRoom(roomCode);
+        }
+        continue;
+      }
+
       const hostConn = room.hostId ? connections.get(room.hostId) : undefined;
       // A reserved invite room has no host until the first player arrives.
       const hostAlive = room.hostId === null || Boolean(hostConn && hostConn.ws.readyState === WebSocket.OPEN);
       const guestConn = room.guestId ? connections.get(room.guestId) : null;
       const guestAlive = Boolean(guestConn && guestConn.ws.readyState === WebSocket.OPEN);
 
+      if (!hostAlive && canHoldFriendRoomForHost(room)) {
+        holdFriendRoomForHost(room);
+        continue;
+      }
       if (!hostAlive || now > room.expiresAt) {
         expireFriendRoom(roomCode);
         continue;

@@ -46,7 +46,7 @@ describe("server message validation in the app", () => {
   });
 
   it("shows every room error the server can send, including join rate limiting", () => {
-    for (const code of ["ALREADY_IN_GAME", "ROOM_NOT_FOUND", "ROOM_FULL", "ROOM_EXPIRED", "STATE_BLOCKED", "RATE_LIMITED"]) {
+    for (const code of ["ALREADY_IN_GAME", "ROOM_NOT_FOUND", "ROOM_FULL", "ROOM_EXPIRED", "HOST_RECONNECTING", "STATE_BLOCKED", "RATE_LIMITED"]) {
       expect(wsServerMessageSchema.safeParse({ type: "room_error", message: "x", code }).success).toBe(true);
     }
     expect(wsServerMessageSchema.safeParse({ type: "room_error", message: "x" }).success).toBe(true);
@@ -64,6 +64,11 @@ describe("server message validation in the app", () => {
       message: "Friend left the room.",
     }).success).toBe(true);
     expect(wsServerMessageSchema.safeParse({ type: "room_reopened", roomCode: "DUEL42", message: "x" }).success).toBe(false);
+  });
+
+  it("needs the time left on a room code the host took back after reconnecting", () => {
+    expect(wsServerMessageSchema.safeParse({ type: "room_resumed", roomCode: "DUEL42", expiresInMs: 420_000 }).success).toBe(true);
+    expect(wsServerMessageSchema.safeParse({ type: "room_resumed", roomCode: "DUEL42" }).success).toBe(false);
   });
 
   it("accepts errors and flow errors with optional fields", () => {

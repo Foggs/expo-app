@@ -21,7 +21,9 @@ import {
 } from "react";
 import { Platform, AppState } from "react-native";
 import {
+  HOST_RECONNECT_GRACE_MS,
   ROOM_CODE_LENGTH,
+  ROOM_LOST_ON_DISCONNECT_MESSAGE,
   isValidRoomCode,
   normalizeRoomCode,
 } from "@shared/friendRoom";
@@ -52,7 +54,16 @@ export type MatchStatus =
   | "opponent_disconnected"
   | "completed";
 export type MatchType = "queue" | "friend";
-export type FriendRoomStatus = "idle" | "creating" | "joining" | "waiting_for_friend";
+/**
+ * "reconnecting": this player created the code, their connection dropped, and
+ * they are getting the same code back (the server holds it for a short while).
+ */
+export type FriendRoomStatus =
+  | "idle"
+  | "creating"
+  | "joining"
+  | "waiting_for_friend"
+  | "reconnecting";
 
 export interface MatchInfo {
   gameId: string;
@@ -195,6 +206,11 @@ interface WebSocketContextValue {
 const WebSocketContext = createContext<WebSocketContextValue | null>(null);
 
 const PING_INTERVAL = 25_000;
+/** First retry delay while a host gets their room code back; doubles up to the max. */
+const HOST_RESUME_FIRST_DELAY_MS = 500;
+const HOST_RESUME_MAX_DELAY_MS = 5_000;
+/** Time after the server's hold ends to wait for an answer already on its way. */
+const HOST_RESUME_ANSWER_MARGIN_MS = 5_000;
 
 function getWsUrl(): string {
   if (Platform.OS === "web" && typeof window !== "undefined") {
@@ -238,6 +254,14 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const pendingRoomActionRef = useRef<Record<string, unknown> | null>(null);
   const activeMatchTypeRef = useRef<MatchType | null>(null);
   const friendRoomCodeRef = useRef<string | null>(null);
+  /** The code this player created and is waiting in, so a dropped connection can resume it. */
+  const hostedRoomCodeRef = useRef<string | null>(null);
+  /** Set while getting a hosted room code back after the connection dropped. */
+  const hostResumeRef = useRef<{ roomCode: string; deadline: number; attempts: number } | null>(null);
+  const hostResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hostResumeGiveUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openSocketRef = useRef<() => void>(() => {});
+  const closeSocketRef = useRef<() => void>(() => {});
   const mountedRef = useRef(true);
   const callbacksRef = useRef<WebSocketCallbacks>({});
   const backgroundedAtRef = useRef<number | null>(null);
@@ -263,6 +287,62 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       backoffTimerRef.current = null;
     }
   }, []);
+
+  const clearHostResume = useCallback(() => {
+    hostResumeRef.current = null;
+    if (hostResumeTimerRef.current) {
+      clearTimeout(hostResumeTimerRef.current);
+      hostResumeTimerRef.current = null;
+    }
+    if (hostResumeGiveUpTimerRef.current) {
+      clearTimeout(hostResumeGiveUpTimerRef.current);
+      hostResumeGiveUpTimerRef.current = null;
+    }
+  }, []);
+
+  /** The hosted code could not be recovered in time: back to the start, saying why. */
+  const giveUpHostResume = useCallback(() => {
+    clearHostResume();
+    hostedRoomCodeRef.current = null;
+    pendingRoomActionRef.current = null;
+    setFriendRoomStatus("idle");
+    setFriendRoomCode(null);
+    setFriendRoomError(ROOM_LOST_ON_DISCONNECT_MESSAGE);
+  }, [clearHostResume]);
+
+  /** Opens a new connection that asks for the hosted room code back. */
+  const attemptHostResume = useCallback(() => {
+    const resume = hostResumeRef.current;
+    if (!resume || !mountedRef.current) return;
+    if (hostResumeTimerRef.current) {
+      clearTimeout(hostResumeTimerRef.current);
+      hostResumeTimerRef.current = null;
+    }
+    pendingRoomActionRef.current = { type: "resume_room", roomCode: resume.roomCode };
+    openSocketRef.current();
+  }, []);
+
+  /** Retries with growing delays until the server's hold on the code runs out. */
+  const scheduleHostResume = useCallback(() => {
+    const resume = hostResumeRef.current;
+    if (!resume || !mountedRef.current) return;
+    const msLeft = resume.deadline - Date.now();
+    if (msLeft <= 0) {
+      giveUpHostResume();
+      return;
+    }
+    const delay = Math.min(
+      HOST_RESUME_FIRST_DELAY_MS * 2 ** resume.attempts,
+      HOST_RESUME_MAX_DELAY_MS,
+      msLeft,
+    );
+    resume.attempts += 1;
+    if (hostResumeTimerRef.current) clearTimeout(hostResumeTimerRef.current);
+    hostResumeTimerRef.current = setTimeout(() => {
+      hostResumeTimerRef.current = null;
+      if (hostResumeRef.current === resume) attemptHostResume();
+    }, delay);
+  }, [attemptHostResume, giveUpHostResume]);
 
   const sendRaw = useCallback((msg: Record<string, unknown>): boolean => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -306,6 +386,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       case "match_found":
         activeMatchTypeRef.current = msg.matchType;
         pendingRoomActionRef.current = null;
+        hostedRoomCodeRef.current = null;
+        clearHostResume();
         setFriendRoomStatus("idle");
         setFriendRoomCode(null);
         setFriendRoomError(null);
@@ -370,6 +452,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
       case "room_created":
         pendingRoomActionRef.current = null;
+        hostedRoomCodeRef.current = msg.roomCode;
         setFriendRoomStatus("waiting_for_friend");
         setFriendRoomCode(msg.roomCode);
         setFriendRoomExpiry({ roomCode: msg.roomCode, expiresAt: Date.now() + msg.expiresInMs });
@@ -378,6 +461,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
       case "room_joined":
         pendingRoomActionRef.current = null;
+        hostedRoomCodeRef.current = null;
         setFriendRoomStatus("waiting_for_friend");
         setFriendRoomCode(msg.roomCode);
         setFriendRoomExpiry(null);
@@ -388,14 +472,28 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         // The friend who joined is gone; keep waiting with the same code,
         // whose time the server just reset.
         pendingRoomActionRef.current = null;
+        hostedRoomCodeRef.current = msg.roomCode;
         setFriendRoomStatus("waiting_for_friend");
         setFriendRoomCode(msg.roomCode);
         setFriendRoomExpiry({ roomCode: msg.roomCode, expiresAt: Date.now() + msg.expiresInMs });
         setFriendRoomError(msg.message);
         break;
 
+      case "room_resumed":
+        // Reconnected in time: the code already shared keeps working.
+        pendingRoomActionRef.current = null;
+        clearHostResume();
+        hostedRoomCodeRef.current = msg.roomCode;
+        setFriendRoomStatus("waiting_for_friend");
+        setFriendRoomCode(msg.roomCode);
+        setFriendRoomExpiry({ roomCode: msg.roomCode, expiresAt: Date.now() + msg.expiresInMs });
+        setFriendRoomError(null);
+        break;
+
       case "room_error":
         pendingRoomActionRef.current = null;
+        hostedRoomCodeRef.current = null;
+        clearHostResume();
         setFriendRoomStatus("idle");
         setFriendRoomCode(null);
         setFriendRoomError(msg.message);
@@ -429,7 +527,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         cb.onError?.(msg.message, msg.code);
         break;
     }
-  }, [sendRaw]);
+  }, [sendRaw, clearHostResume]);
 
   const openSocket = useCallback(async () => {
     if (
@@ -483,7 +581,35 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         clearPingTimer();
         wsRef.current = null;
         if (!mountedRef.current) return;
-        if (friendRoomCodeRef.current && machineRef.current?.currentStateId === "idle") {
+        const inFriendRoom =
+          friendRoomCodeRef.current !== null && machineRef.current?.currentStateId === "idle";
+        if (hostResumeRef.current) {
+          // A reconnect attempt failed; try again while the code is held.
+          scheduleHostResume();
+        } else if (
+          inFriendRoom &&
+          hostedRoomCodeRef.current !== null &&
+          hostedRoomCodeRef.current === friendRoomCodeRef.current
+        ) {
+          // This player's code is already shared: the server holds it for a
+          // short while, so reconnect and take it back.
+          const resume = {
+            roomCode: hostedRoomCodeRef.current,
+            deadline: Date.now() + HOST_RECONNECT_GRACE_MS,
+            attempts: 0,
+          };
+          hostResumeRef.current = resume;
+          pendingRoomActionRef.current = null;
+          setFriendRoomStatus("reconnecting");
+          setFriendRoomError(null);
+          hostResumeGiveUpTimerRef.current = setTimeout(() => {
+            hostResumeGiveUpTimerRef.current = null;
+            if (hostResumeRef.current !== resume) return;
+            closeSocketRef.current();
+            giveUpHostResume();
+          }, HOST_RECONNECT_GRACE_MS + HOST_RESUME_ANSWER_MARGIN_MS);
+          scheduleHostResume();
+        } else if (inFriendRoom) {
           pendingRoomActionRef.current = null;
           setFriendRoomStatus("idle");
           setFriendRoomCode(null);
@@ -494,7 +620,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
       ws.onerror = () => {
         if (!mountedRef.current) return;
-        if (friendRoomCodeRef.current && machineRef.current?.currentStateId === "idle") {
+        if (
+          !hostResumeRef.current &&
+          friendRoomCodeRef.current &&
+          machineRef.current?.currentStateId === "idle"
+        ) {
           setFriendRoomError("Friend room connection failed.");
         }
         callbacksRef.current.onError?.(
@@ -504,10 +634,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       };
     } catch {
       machineRef.current?.dispatch({ type: "WS_CLOSED" });
+      if (hostResumeRef.current) scheduleHostResume();
     } finally {
       openingSocketRef.current = false;
     }
-  }, [clearPingTimer, sendRaw, handleWsMessage]);
+  }, [clearPingTimer, sendRaw, handleWsMessage, scheduleHostResume, giveUpHostResume]);
 
   const closeSocket = useCallback(() => {
     clearPingTimer();
@@ -519,6 +650,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       wsRef.current = null;
     }
   }, [clearPingTimer]);
+
+  openSocketRef.current = openSocket;
+  closeSocketRef.current = closeSocket;
 
   const effectRunner = useCallback(
     (effect: MatchFlowEffect, dispatch: (event: MatchFlowEvent) => void) => {
@@ -636,13 +770,14 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       clearPingTimer();
       clearReconnectTimer();
       clearBackoffTimer();
+      clearHostResume();
       if (wsRef.current) {
         wsRef.current.onclose = null;
         wsRef.current.close();
         wsRef.current = null;
       }
     };
-  }, [clearPingTimer, clearReconnectTimer, clearBackoffTimer]);
+  }, [clearPingTimer, clearReconnectTimer, clearBackoffTimer, clearHostResume]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
@@ -652,18 +787,23 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         if (backgroundedAtRef.current !== null && machineRef.current?.currentStateId === "playing") {
           sendRaw({ type: "request_game_state" });
         }
+        // Back in the app while getting a hosted code back: retry now rather
+        // than after the remaining delay.
+        if (hostResumeRef.current && !wsRef.current && !openingSocketRef.current) {
+          attemptHostResume();
+        }
         backgroundedAtRef.current = null;
       }
     });
     return () => subscription.remove();
-  }, [sendRaw]);
+  }, [sendRaw, attemptHostResume]);
 
   const connectionStatus = flowStateToConnectionStatus(flowSnapshot.stateId);
   const matchStatus = flowStateToMatchStatus(flowSnapshot.stateId);
   const lastError = flowSnapshot.model.lastError;
   const errorState = flowStateToErrorState(flowSnapshot.stateId, flowSnapshot.model);
   const friendRoomExpiresAt =
-    friendRoomStatus === "waiting_for_friend" &&
+    (friendRoomStatus === "waiting_for_friend" || friendRoomStatus === "reconnecting") &&
     friendRoomCode !== null &&
     friendRoomExpiry?.roomCode === friendRoomCode
       ? friendRoomExpiry.expiresAt
@@ -690,6 +830,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const stopCurrentMode = useCallback(
     (options?: { clearFriendError?: boolean }) => {
       pendingRoomActionRef.current = null;
+      hostedRoomCodeRef.current = null;
+      clearHostResume();
       const shouldLeaveQueue =
         flowSnapshot.stateId === "queueing" || flowSnapshot.stateId === "matched";
       if (shouldLeaveQueue) {
@@ -709,7 +851,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       closeSocket();
       clearLocalSessionState(options);
     },
-    [flowSnapshot.stateId, friendRoomStatus, sendRaw, closeSocket, clearLocalSessionState],
+    [flowSnapshot.stateId, friendRoomStatus, sendRaw, closeSocket, clearLocalSessionState, clearHostResume],
   );
 
   type SwitchTarget = "queue" | "friend_create" | "friend_join";
