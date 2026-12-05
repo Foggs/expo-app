@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Server } from "node:http";
 import express from "express";
-import type { Pool } from "pg";
+import { Pool } from "pg";
 import WebSocket from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -163,6 +163,19 @@ function wait(ms: number): Promise<void> {
   return new Promise((resolveWait) => setTimeout(resolveWait, ms));
 }
 
+/** Waits until some database query is stuck behind a table lock. */
+async function waitForBlockedQuery(): Promise<void> {
+  const deadline = Date.now() + MESSAGE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const { rows } = await appPool.query<{ blocked: number }>(
+      "SELECT count(*)::int AS blocked FROM pg_stat_activity WHERE wait_event_type = 'Lock'",
+    );
+    if (rows[0].blocked > 0) return;
+    await wait(50);
+  }
+  throw new Error("Timed out waiting for a query to block on the table lock");
+}
+
 beforeAll(async () => {
   certs = generateTestCertificates();
   database = await startIsolatedDatabase();
@@ -312,6 +325,69 @@ describe("Friend room expiry", () => {
     await Promise.all([host.take("match_found"), nextFriend.take("match_found")]);
 
     await Promise.all([host.close(), friend.close(), nextFriend.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  it("keeps the host's code with a fresh lifetime when a joining friend's connection drops", async () => {
+    const host = await Client.open(newDeviceToken());
+    host.send({ type: "create_room" });
+    const roomCode = (await host.take("room_created")).roomCode as string;
+    const originalExpiry = Date.now() + FRIEND_ROOM_TTL_MS;
+    const friend = await Client.open(newDeviceToken());
+
+    // Most of the code's time is used up before a friend arrives.
+    await wait(FRIEND_ROOM_TTL_MS - 600);
+
+    // The friend is only in the room while the match is being stored, so hold
+    // that step open: a separate connection locks the games table, and later
+    // renames it so the stalled start fails instead of matching a gone friend.
+    const lockPool = new Pool({ connectionString: database.databaseUrl, max: 1 });
+    const lock = await lockPool.connect();
+    let reopened: ServerMessage;
+    try {
+      await lock.query("BEGIN");
+      await lock.query("ALTER TABLE games RENAME TO games_unavailable");
+
+      friend.send({ type: "join_room", roomCode });
+      await Promise.all([host.take("room_joined"), friend.take("room_joined")]);
+      await waitForBlockedQuery();
+
+      // The friend's phone loses its connection while the match is starting.
+      await friend.drop();
+      reopened = await host.take("room_reopened");
+
+      // Let the stalled start finish; it can no longer find the table and fails.
+      await lock.query("COMMIT");
+      expect(await host.take("room_reopened")).toMatchObject({ roomCode, message: "Failed to start room match." });
+      await lock.query("ALTER TABLE games_unavailable RENAME TO games");
+    } finally {
+      await lock.query("ROLLBACK").catch(() => undefined);
+      await lock
+        .query(
+          "DO $$ BEGIN IF to_regclass('games_unavailable') IS NOT NULL THEN ALTER TABLE games_unavailable RENAME TO games; END IF; END $$",
+        )
+        .catch(() => undefined);
+      lock.release();
+      await lockPool.end();
+    }
+
+    // The host keeps the same code with its full time again, not what was left.
+    expect(reopened).toEqual({
+      type: "room_reopened",
+      roomCode,
+      expiresInMs: FRIEND_ROOM_TTL_MS,
+      message: "Friend left the room.",
+    });
+    expect(host.received("room_error")).toEqual([]);
+    expect(host.received("match_found")).toEqual([]);
+
+    // Past the original expiry, the code still works for the next friend.
+    await wait(Math.max(0, originalExpiry - Date.now()) + 300);
+    expect(host.received("room_error")).toEqual([]);
+    const nextFriend = await Client.open(newDeviceToken());
+    nextFriend.send({ type: "join_room", roomCode });
+    await Promise.all([host.take("match_found"), nextFriend.take("match_found")]);
+
+    await Promise.all([host.close(), nextFriend.close()]);
   }, TEST_TIMEOUT_MS);
 
   describe("when a friend joins after the code expired but before cleanup", () => {

@@ -8,3 +8,5 @@ Only a code room (created with create_room) waits for its host after a dropped c
 **Why:** Phones switching networks leave half-open sockets that the server only notices after a heartbeat timeout. Matching by connection would refuse the host's own return. Invite rooms already have their own short timeout and retry flow.
 
 **How to apply:** Any new "host left" path must say whether it is a deliberate leave or a lost connection. Every check of the wait deadline must also run when a join or resume message arrives, not only in the periodic cleanup, because cleanup can run long after the deadline.
+
+**Testing guest drops:** a joining friend is only "in" a room while the match is being saved, so a test that drops the friend there must hold that save open. Lock the games table from a separate database connection, then rename it inside the same transaction so the save fails once the lock is released. If the save succeeds, the match currently starts even though the friend is gone.
