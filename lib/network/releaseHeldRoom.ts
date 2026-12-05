@@ -1,10 +1,25 @@
 /**
- * When a host leaves while their app is still reconnecting, there is no open
- * connection to send leave_room on, and the server keeps holding the code for
- * the rest of its reconnect window. This opens a short-lived connection that
- * asks the server to let that code go, retrying with growing delays until the
- * server answers or the hold would have ended anyway.
+ * When a host leaves a code room they created, leave_room on the main
+ * connection may never arrive: the app may still be reconnecting, or the
+ * connection may have died without the app noticing yet (a phone switching
+ * networks). The server would then keep holding the code for the rest of its
+ * reconnect window and tell friends the host is reconnecting. This opens a
+ * short-lived connection that asks the server to let that code go, retrying
+ * with growing delays until the server answers or the hold would have ended
+ * anyway. The release is harmless when leave_room did arrive.
  */
+
+/**
+ * Which code, if any, to release on a separate connection when the player
+ * leaves: the code being taken back after a dropped connection, otherwise the
+ * code this player created and is waiting in.
+ */
+export function roomCodeToReleaseOnLeave(state: {
+  resumingRoomCode: string | null;
+  hostedRoomCode: string | null;
+}): string | null {
+  return state.resumingRoomCode ?? state.hostedRoomCode;
+}
 
 const FIRST_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 5_000;

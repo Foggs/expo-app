@@ -36,7 +36,7 @@ import {
 } from "@/lib/state/matchFlow";
 import { resolveNativeWsUrl } from "@/lib/network/endpoints";
 import { wsServerMessageSchema } from "@/lib/network/serverMessages";
-import { releaseHeldRoom } from "@/lib/network/releaseHeldRoom";
+import { releaseHeldRoom, roomCodeToReleaseOnLeave } from "@/lib/network/releaseHeldRoom";
 import { getSessionToken } from "@/lib/sessionToken";
 import { usePlayerIdentity } from "@/contexts/PlayerIdentityContext";
 import type {
@@ -833,8 +833,9 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   );
 
   /**
-   * The host left while reconnecting: there is no open connection to send
-   * leave_room on, so ask the server to drop the held code on a separate one.
+   * The host left a code they created. leave_room may never arrive (the app is
+   * reconnecting, or its connection died without the app noticing yet), so
+   * also ask the server to drop the code on a separate, short-lived connection.
    */
   const releaseHeldRoomCode = useCallback((roomCode: string) => {
     let url: string;
@@ -857,8 +858,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const stopCurrentMode = useCallback(
     (options?: { clearFriendError?: boolean }) => {
       pendingRoomActionRef.current = null;
+      const heldRoomCode = roomCodeToReleaseOnLeave({
+        resumingRoomCode: hostResumeRef.current?.roomCode ?? null,
+        hostedRoomCode: hostedRoomCodeRef.current,
+      });
       hostedRoomCodeRef.current = null;
-      const heldRoomCode = hostResumeRef.current?.roomCode ?? null;
       clearHostResume();
       if (heldRoomCode) releaseHeldRoomCode(heldRoomCode);
       const shouldLeaveQueue =
