@@ -242,6 +242,19 @@ export const wsClientMessageSchema = z.discriminatedUnion("type", [
         error: "Invalid room code",
       }),
   }).strict(),
+  /**
+   * The host left while their app was still reconnecting: close the code the
+   * server is holding for them instead of waiting out the reconnect window.
+   */
+  z.object({
+    type: z.literal("release_room"),
+    roomCode: z
+      .string()
+      .transform((value) => normalizeRoomCode(value))
+      .refine((value) => isValidRoomCode(value), {
+        error: "Invalid room code",
+      }),
+  }).strict(),
   z.object({
     type: z.literal("draw_stroke"),
     stroke: z.object({
@@ -324,6 +337,8 @@ export type WsServerMessage =
   | { type: "room_reopened"; roomCode: string; expiresInMs: number; message: string }
   /** The host reconnected in time and is back in their room, with expiresInMs left on the code. */
   | { type: "room_resumed"; roomCode: string; expiresInMs: number }
+  /** Answer to release_room: the server no longer holds this code for the player. */
+  | { type: "room_released"; roomCode: string }
   | {
       type: "room_error";
       message: string;

@@ -531,6 +531,65 @@ describe("Friend room expiry", () => {
 
       await friend.close();
     }, TEST_TIMEOUT_MS);
+
+    it("closes the held code straight away when the host leaves while reconnecting", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      await host.drop();
+
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ code: "HOST_RECONNECTING" });
+
+      // Somebody else cannot close the room.
+      const stranger = await Client.open(newDeviceToken());
+      stranger.send({ type: "release_room", roomCode });
+      expect(await stranger.take("room_released")).toEqual({ type: "room_released", roomCode });
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ code: "HOST_RECONNECTING" });
+
+      // The host taps Leave Room before the app got the code back: it asks
+      // the server, on a short-lived connection, to let the code go.
+      const leaving = await Client.open(hostToken);
+      leaving.send({ type: "release_room", roomCode });
+      expect(await leaving.take("room_released")).toEqual({ type: "room_released", roomCode });
+      await leaving.close();
+
+      // Well inside the reconnect window, the code is already gone.
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toEqual({
+        type: "room_error",
+        message: "Room not found.",
+        code: "ROOM_NOT_FOUND",
+      });
+      const lateHost = await Client.open(hostToken);
+      lateHost.send({ type: "resume_room", roomCode });
+      expect(await lateHost.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      await Promise.all([friend.close(), stranger.close(), lateHost.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("closes the code when the host leaves before the server notices the old connection is gone", async () => {
+      const hostToken = newDeviceToken();
+      const oldConnection = await Client.open(hostToken);
+      oldConnection.send({ type: "create_room" });
+      const roomCode = (await oldConnection.take("room_created")).roomCode as string;
+
+      const leaving = await Client.open(hostToken);
+      leaving.send({ type: "release_room", roomCode });
+      await leaving.take("room_released");
+      await leaving.close();
+
+      // When the old connection finally closes, it does not hold the code again.
+      await oldConnection.drop();
+      const friend = await Client.open(newDeviceToken());
+      friend.send({ type: "join_room", roomCode });
+      expect(await friend.take("room_error")).toMatchObject({ message: "Room not found.", code: "ROOM_NOT_FOUND" });
+
+      await friend.close();
+    }, TEST_TIMEOUT_MS);
   });
 
   describe("when the host's reconnect window ends before cleanup runs", () => {

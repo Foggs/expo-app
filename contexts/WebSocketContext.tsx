@@ -36,6 +36,7 @@ import {
 } from "@/lib/state/matchFlow";
 import { resolveNativeWsUrl } from "@/lib/network/endpoints";
 import { wsServerMessageSchema } from "@/lib/network/serverMessages";
+import { releaseHeldRoom } from "@/lib/network/releaseHeldRoom";
 import { getSessionToken } from "@/lib/sessionToken";
 import { usePlayerIdentity } from "@/contexts/PlayerIdentityContext";
 import type {
@@ -260,6 +261,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const hostResumeRef = useRef<{ roomCode: string; deadline: number; attempts: number } | null>(null);
   const hostResumeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hostResumeGiveUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** Stops for short-lived connections releasing codes the host left while reconnecting. */
+  const heldRoomReleasesRef = useRef<Set<() => void>>(new Set());
   const openSocketRef = useRef<() => void>(() => {});
   const closeSocketRef = useRef<() => void>(() => {});
   const mountedRef = useRef(true);
@@ -771,6 +774,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       clearReconnectTimer();
       clearBackoffTimer();
       clearHostResume();
+      for (const stopRelease of heldRoomReleasesRef.current) stopRelease();
+      heldRoomReleasesRef.current.clear();
       if (wsRef.current) {
         wsRef.current.onclose = null;
         wsRef.current.close();
@@ -827,11 +832,35 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  /**
+   * The host left while reconnecting: there is no open connection to send
+   * leave_room on, so ask the server to drop the held code on a separate one.
+   */
+  const releaseHeldRoomCode = useCallback((roomCode: string) => {
+    let url: string;
+    try {
+      url = getWsUrl();
+    } catch {
+      return;
+    }
+    const releases = heldRoomReleasesRef.current;
+    const stopRelease: () => void = releaseHeldRoom({
+      roomCode,
+      url,
+      getSessionToken,
+      giveUpAt: Date.now() + HOST_RECONNECT_GRACE_MS + HOST_RESUME_ANSWER_MARGIN_MS,
+      onFinished: () => releases.delete(stopRelease),
+    });
+    releases.add(stopRelease);
+  }, []);
+
   const stopCurrentMode = useCallback(
     (options?: { clearFriendError?: boolean }) => {
       pendingRoomActionRef.current = null;
       hostedRoomCodeRef.current = null;
+      const heldRoomCode = hostResumeRef.current?.roomCode ?? null;
       clearHostResume();
+      if (heldRoomCode) releaseHeldRoomCode(heldRoomCode);
       const shouldLeaveQueue =
         flowSnapshot.stateId === "queueing" || flowSnapshot.stateId === "matched";
       if (shouldLeaveQueue) {
@@ -851,7 +880,15 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       closeSocket();
       clearLocalSessionState(options);
     },
-    [flowSnapshot.stateId, friendRoomStatus, sendRaw, closeSocket, clearLocalSessionState, clearHostResume],
+    [
+      flowSnapshot.stateId,
+      friendRoomStatus,
+      sendRaw,
+      closeSocket,
+      clearLocalSessionState,
+      clearHostResume,
+      releaseHeldRoomCode,
+    ],
   );
 
   type SwitchTarget = "queue" | "friend_create" | "friend_join";

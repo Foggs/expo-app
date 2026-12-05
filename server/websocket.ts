@@ -432,6 +432,14 @@ function holdFriendRoomForHost(room: FriendRoom): void {
   room.hostReconnectDeadline = Date.now() + hostReconnectGraceMs;
 }
 
+/** Whether this player created the code room, by player identity rather than connection. */
+function isCodeRoomHostPlayer(room: FriendRoom, conn: PlayerConnection): boolean {
+  return (
+    room.hostPlayerKey !== null &&
+    (room.hostPlayerKey === conn.sessionKey || conn.playerKeys.includes(room.hostPlayerKey))
+  );
+}
+
 function isPastHostReconnectDeadline(room: FriendRoom, now: number): boolean {
   return room.hostReconnectDeadline !== null && now > room.hostReconnectDeadline;
 }
@@ -892,10 +900,7 @@ async function handleResumeRoom(conn: PlayerConnection, roomCode: string): Promi
 
   const now = Date.now();
   const room = friendRooms.get(roomCode);
-  const isRoomHost =
-    room !== undefined &&
-    room.hostPlayerKey !== null &&
-    (room.hostPlayerKey === conn.sessionKey || conn.playerKeys.includes(room.hostPlayerKey));
+  const isRoomHost = room !== undefined && isCodeRoomHostPlayer(room, conn);
   if (!room || !isRoomHost || room.guestId !== null || isPastHostReconnectDeadline(room, now)) {
     if (room && isRoomHost && isPastHostReconnectDeadline(room, now)) removeFriendRoom(roomCode);
     sendMessage(conn, {
@@ -932,6 +937,21 @@ async function handleResumeRoom(conn: PlayerConnection, roomCode: string): Promi
   conn.friendRoomCode = roomCode;
 
   sendMessage(conn, { type: "room_resumed", roomCode, expiresInMs: room.expiresAt - now });
+}
+
+/**
+ * The host left while their app was still reconnecting, so they had no open
+ * connection to send leave_room on: close the code the server is holding for
+ * them now, so a friend who tries it hears it is gone. Always answers, so the
+ * app knows it can stop asking.
+ */
+async function handleReleaseRoom(conn: PlayerConnection, roomCode: string): Promise<void> {
+  const room = friendRooms.get(roomCode);
+  // A friend already in the room is starting a match; leave that to finish or fail.
+  if (room && isCodeRoomHostPlayer(room, conn) && room.guestId === null) {
+    removeFriendRoom(roomCode);
+  }
+  sendMessage(conn, { type: "room_released", roomCode });
 }
 
 function handleLeaveRoom(conn: PlayerConnection): void {
@@ -1256,6 +1276,10 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
 
     case "resume_room":
       withLock(roomLocks, msg.roomCode, () => handleResumeRoom(conn, msg.roomCode));
+      break;
+
+    case "release_room":
+      withLock(roomLocks, msg.roomCode, () => handleReleaseRoom(conn, msg.roomCode));
       break;
 
     case "leave_room":

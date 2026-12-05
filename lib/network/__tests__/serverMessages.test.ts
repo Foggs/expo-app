@@ -71,6 +71,11 @@ describe("server message validation in the app", () => {
     expect(wsServerMessageSchema.safeParse({ type: "room_resumed", roomCode: "DUEL42" }).success).toBe(false);
   });
 
+  it("names the code the server released for a host who left while reconnecting", () => {
+    expect(wsServerMessageSchema.safeParse({ type: "room_released", roomCode: "DUEL42" }).success).toBe(true);
+    expect(wsServerMessageSchema.safeParse({ type: "room_released" }).success).toBe(false);
+  });
+
   it("accepts errors and flow errors with optional fields", () => {
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "Rate limited, slow down", code: "RATE_LIMITED" }).success).toBe(true);
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "x" }).success).toBe(true);

@@ -65,6 +65,7 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
     roomCode: z.string(),
     expiresInMs: z.number().nonnegative(),
   }),
+  z.object({ type: z.literal("room_released"), roomCode: z.string() }),
   z.object({
     type: z.literal("room_error"),
     message: z.string(),

@@ -12,4 +12,4 @@
 - [Apple app identity](apple-app-identity.md) — existing App Store Connect record uses app.replit.sketchduel; preserve that record.
 - [Remote Expo authentication](remote-expo-authentication.md) — browser localhost callbacks cannot reach a CLI running remotely; use device login.
 - [EAS archive storage](eas-archive-storage.md) — exclude dependency caches; EAS staging can exhaust the smaller temporary filesystem despite free workspace space.
-- [Friend room host reconnect](friend-room-host-reconnect.md) — only code rooms wait for a dropped host; resume matches by player, not socket; deliberate leave closes at once.
+- [Friend room host reconnect](friend-room-host-reconnect.md) — only code rooms wait for a dropped host; resume/release by player, not socket; deliberate leave closes at once.

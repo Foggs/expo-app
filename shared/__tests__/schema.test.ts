@@ -80,6 +80,15 @@ describe("WebSocket client messages", () => {
     rejects(wsClientMessageSchema, { type: "join_room", roomCode: 123456 });
   });
 
+  it("needs a valid room code to release a code held while reconnecting", () => {
+    const result = wsClientMessageSchema.safeParse({ type: "release_room", roomCode: "abc234" });
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual({ type: "release_room", roomCode: "ABC234" });
+
+    rejects(wsClientMessageSchema, { type: "release_room" });
+    rejects(wsClientMessageSchema, { type: "release_room", roomCode: "ABC" });
+  });
+
   it("keeps live stroke size limits", () => {
     accepts(wsClientMessageSchema, { type: "draw_stroke", stroke: wsStroke({ path: "x".repeat(50_000) }) });
     rejects(wsClientMessageSchema, { type: "draw_stroke", stroke: wsStroke({ path: "x".repeat(50_001) }) });
