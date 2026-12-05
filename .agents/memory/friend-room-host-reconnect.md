@@ -11,4 +11,6 @@ A host who leaves a code they created cannot trust leave_room to arrive (the app
 
 **How to apply:** Any new "host left" path must say whether it is a deliberate leave or a lost connection. Every check of the wait deadline must also run when a join or resume message arrives, not only in the periodic cleanup, because cleanup can run long after the deadline.
 
-**Testing guest drops:** a joining friend is only "in" a room while the match is being saved, so a test that drops the friend there must hold that save open. Lock the games table from a separate database connection, then rename it inside the same transaction so the save fails once the lock is released. If the save succeeds, the match currently starts even though the friend is gone. To test the host leaving instead, lock the table without renaming it, so only the cancel can stop the match.
+**Testing guest drops:** a joining friend is only "in" a room while the match is being saved, so a test that drops the friend there must hold that save open. Lock the games table from a separate database connection, then rename it inside the same transaction so the save fails once the lock is released, or lock without renaming so the save succeeds and only the join's after-save check (friend still the guest, connection open) can stop the match. To test the host leaving, lock without renaming too.
+
+**Friend leaves mid-save:** the host keeps the reopened code; the saved game is marked abandoned and nobody gets match_found. The drop path already told the host, so the cancel stays silent.

@@ -889,18 +889,35 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
   sendMessage(conn, { type: "room_joined", roomCode });
   sendMessage(hostConn, { type: "room_joined", roomCode });
 
+  // Either player may go while the match is being saved. The host may leave
+  // (release_room does not wait for this join): the friend has then been told
+  // and the room is gone. The friend may drop or leave: the host has then been
+  // told and the room reopened for them, and must keep that code.
+  const roomIsGone = () => friendRooms.get(roomCode) !== room;
+  const guestIsGone = () => room.guestId !== conn.id || getOpenConnection(conn.id) !== conn;
   try {
-    // The host may leave while the match is being saved (release_room does not
-    // wait for this join); the friend has then been told and the room is gone.
-    const gameId = await startGameForPlayers(hostConn, conn, "friend", () => friendRooms.get(roomCode) === room);
+    const gameId = await startGameForPlayers(hostConn, conn, "friend", () => !roomIsGone() && !guestIsGone());
     console.log(`Friend match created in room ${roomCode} (game ${gameId})`);
     removeFriendRoom(roomCode);
   } catch (err) {
-    if (friendRooms.get(roomCode) !== room) {
+    if (roomIsGone()) {
       // The room closed while the match was starting (the host left, or the
       // code expired), and whoever closed it already told both players.
       const reason = err instanceof MatchCancelledError ? "cancelled" : "failed";
       console.log(`Friend match in room ${roomCode} ${reason} after the room closed`);
+      return;
+    }
+    if (err instanceof MatchCancelledError) {
+      // The friend went while the match was being saved; the host keeps the
+      // code for the next friend. Usually the host was already told the room
+      // reopened. If the friend's connection is closing but its cleanup has
+      // not run yet, they are still the guest: let them go now.
+      if (room.guestId === conn.id) {
+        leaveFriendRoom(conn, true);
+      } else {
+        clearFriendRoomCode(conn, roomCode);
+      }
+      console.log(`Friend match in room ${roomCode} cancelled after the friend left`);
       return;
     }
     conn.friendRoomCode = null;

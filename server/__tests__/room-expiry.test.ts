@@ -176,6 +176,28 @@ async function waitForBlockedQuery(): Promise<void> {
   throw new Error("Timed out waiting for a query to block on the table lock");
 }
 
+/** The status of the one game saved since `earlierGameIds`, once it reaches `expected`. */
+async function waitForNewGameStatus(earlierGameIds: string[], expected: string): Promise<string | undefined> {
+  const deadline = Date.now() + MESSAGE_TIMEOUT_MS;
+  let status: string | undefined;
+  while (Date.now() < deadline) {
+    const { rows } = await appPool.query<{ status: string }>(
+      "SELECT status FROM games WHERE NOT (id = ANY($1::varchar[]))",
+      [earlierGameIds],
+    );
+    expect(rows.length).toBeLessThanOrEqual(1);
+    status = rows[0]?.status;
+    if (status === expected) break;
+    await wait(50);
+  }
+  return status;
+}
+
+async function existingGameIds(): Promise<string[]> {
+  const { rows } = await appPool.query<{ id: string }>("SELECT id FROM games");
+  return rows.map((row) => row.id);
+}
+
 beforeAll(async () => {
   certs = generateTestCertificates();
   database = await startIsolatedDatabase();
@@ -390,6 +412,67 @@ describe("Friend room expiry", () => {
     await Promise.all([host.close(), nextFriend.close()]);
   }, TEST_TIMEOUT_MS);
 
+  it("does not start the match when a joining friend drops and the save then succeeds", async () => {
+    const host = await Client.open(newDeviceToken());
+    host.send({ type: "create_room" });
+    const roomCode = (await host.take("room_created")).roomCode as string;
+    const originalExpiry = Date.now() + FRIEND_ROOM_TTL_MS;
+    const friend = await Client.open(newDeviceToken());
+    const earlierGameIds = await existingGameIds();
+
+    // Most of the code's time is used up before a friend arrives.
+    await wait(FRIEND_ROOM_TTL_MS - 600);
+
+    // The friend is only in the room while the match is being saved, so hold
+    // that step open with a table lock from a separate connection. The save
+    // succeeds once the lock is released.
+    const lockPool = new Pool({ connectionString: database.databaseUrl, max: 1 });
+    const lock = await lockPool.connect();
+    let reopened: ServerMessage;
+    try {
+      await lock.query("BEGIN");
+      await lock.query("LOCK TABLE games IN ACCESS EXCLUSIVE MODE");
+
+      friend.send({ type: "join_room", roomCode });
+      await Promise.all([host.take("room_joined"), friend.take("room_joined")]);
+      await waitForBlockedQuery();
+
+      // The friend's phone loses its connection while the match is starting.
+      await friend.drop();
+      reopened = await host.take("room_reopened");
+
+      await lock.query("COMMIT");
+    } finally {
+      await lock.query("ROLLBACK").catch(() => undefined);
+      lock.release();
+      await lockPool.end();
+    }
+
+    // The saved game is set aside instead of started against nobody.
+    expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
+    expect(reopened).toEqual({
+      type: "room_reopened",
+      roomCode,
+      expiresInMs: FRIEND_ROOM_TTL_MS,
+      message: "Friend left the room.",
+    });
+    expect(host.received("match_found")).toEqual([]);
+    expect(host.received("game_state")).toEqual([]);
+    expect(host.received("opponent_disconnected")).toEqual([]);
+    expect(host.received("room_reopened")).toEqual([]);
+    expect(host.received("room_error")).toEqual([]);
+
+    // Past the original expiry, the code the host was told still works does.
+    await wait(Math.max(0, originalExpiry - Date.now()) + 300);
+    expect(host.received("room_error")).toEqual([]);
+    const nextFriend = await Client.open(newDeviceToken());
+    nextFriend.send({ type: "join_room", roomCode });
+    const [hostMatch, friendMatch] = await Promise.all([host.take("match_found"), nextFriend.take("match_found")]);
+    expect(hostMatch.gameId).toBe(friendMatch.gameId);
+
+    await Promise.all([host.close(), nextFriend.close()]);
+  }, TEST_TIMEOUT_MS);
+
   describe("when a friend joins after the code expired but before cleanup", () => {
     beforeAll(() => startWebSocket(NO_CLEANUP_INTERVAL_MS));
 
@@ -597,8 +680,7 @@ describe("Friend room expiry", () => {
       host.send({ type: "create_room" });
       const roomCode = (await host.take("room_created")).roomCode as string;
       const friend = await Client.open(newDeviceToken());
-      const { rows: before } = await appPool.query<{ id: string }>("SELECT id FROM games");
-      const earlierGameIds = before.map((row) => row.id);
+      const earlierGameIds = await existingGameIds();
 
       // The friend is only in the room while the match is being saved, so hold
       // that step open with a table lock from a separate connection. The save
@@ -635,19 +717,7 @@ describe("Friend room expiry", () => {
       }
 
       // The saved game is set aside instead of started.
-      const deadline = Date.now() + MESSAGE_TIMEOUT_MS;
-      let status: string | undefined;
-      while (Date.now() < deadline) {
-        const { rows } = await appPool.query<{ status: string }>(
-          "SELECT status FROM games WHERE NOT (id = ANY($1::varchar[]))",
-          [earlierGameIds],
-        );
-        expect(rows.length).toBeLessThanOrEqual(1);
-        status = rows[0]?.status;
-        if (status === "abandoned") break;
-        await wait(50);
-      }
-      expect(status).toBe("abandoned");
+      expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
       expect(friend.received("match_found")).toEqual([]);
       expect(host.received("match_found")).toEqual([]);
       expect(friend.received("room_error")).toEqual([]);
