@@ -445,6 +445,26 @@ function isPastHostReconnectDeadline(room: FriendRoom, now: number): boolean {
 }
 
 /**
+ * The host is gone for good: close the room, and tell a friend who is joining
+ * so they are not left waiting. Their join notices the room is gone and does
+ * not start the match.
+ */
+function closeFriendRoomForHostLeaving(room: FriendRoom, notifyGuest = true): void {
+  const guestConn = room.guestId ? connections.get(room.guestId) : undefined;
+  if (guestConn) {
+    clearFriendRoomCode(guestConn, room.roomCode);
+    if (notifyGuest && guestConn.ws.readyState === WebSocket.OPEN) {
+      sendMessage(guestConn, {
+        type: "room_error",
+        message: "Host left the room.",
+        code: "STATE_BLOCKED",
+      });
+    }
+  }
+  removeFriendRoom(room.roomCode);
+}
+
+/**
  * `connectionLost` is set when the player's connection dropped rather than
  * them choosing to leave: a host's code room then waits for them to return.
  */
@@ -462,20 +482,7 @@ function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true, conne
       holdFriendRoomForHost(room);
       return;
     }
-    if (room.guestId) {
-      const guestConn = connections.get(room.guestId);
-      if (guestConn) {
-        clearFriendRoomCode(guestConn, roomCode);
-        if (notifyOtherPlayer && guestConn.ws.readyState === WebSocket.OPEN) {
-          sendMessage(guestConn, {
-            type: "room_error",
-            message: "Host left the room.",
-            code: "STATE_BLOCKED",
-          });
-        }
-      }
-    }
-    friendRooms.delete(roomCode);
+    closeFriendRoomForHostLeaving(room, notifyOtherPlayer);
     return;
   }
 
@@ -543,10 +550,24 @@ function cleanupConnection(connId: string): void {
   if (conn.friendIds) friendHub.playersChanged([conn.sessionKey]);
 }
 
+/** Thrown when a match stopped being wanted while it was being saved. */
+class MatchCancelledError extends Error {
+  constructor() {
+    super("Match cancelled while it was being saved");
+    this.name = "MatchCancelledError";
+  }
+}
+
+/**
+ * `stillWanted` is checked after each save step: saving takes time, and a
+ * player may leave meanwhile. If it returns false, the saved game is marked
+ * abandoned, nobody is told about the match, and MatchCancelledError is thrown.
+ */
 async function startGameForPlayers(
   player1: PlayerConnection,
   player2: PlayerConnection,
   matchType: "queue" | "friend",
+  stillWanted: () => boolean = () => true,
 ): Promise<string> {
   removeFromQueue(player1.id);
   removeFromQueue(player2.id);
@@ -556,6 +577,7 @@ async function startGameForPlayers(
   try {
     const game = await storage.createGame(undefined, player1.sessionKey, player2.sessionKey);
     gameId = game.id;
+    if (!stillWanted()) throw new MatchCancelledError();
 
     const room: GameRoom = {
       gameId,
@@ -577,16 +599,25 @@ async function startGameForPlayers(
     player2.playerRole = "player2";
 
     await storage.updateGame(gameId, { status: "active" });
+    if (!stillWanted()) throw new MatchCancelledError();
     friendHub.playersChanged([player1.sessionKey, player2.sessionKey]);
   } catch (err) {
     // Roll back in-memory state so players are not left in a ghost game.
     if (gameId) {
       gameRooms.delete(gameId);
     }
-    player1.gameId = null;
-    player1.playerRole = null;
-    player2.gameId = null;
-    player2.playerRole = null;
+    for (const player of [player1, player2]) {
+      if (player.gameId === gameId) {
+        player.gameId = null;
+        player.playerRole = null;
+      }
+    }
+    if (err instanceof MatchCancelledError && gameId) {
+      const cancelledGameId = gameId;
+      storage.updateGame(cancelledGameId, { status: "abandoned" }).catch((updateErr) => {
+        console.error(`Failed to mark cancelled game ${cancelledGameId} as abandoned:`, updateErr);
+      });
+    }
     throw err;
   }
 
@@ -859,10 +890,19 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
   sendMessage(hostConn, { type: "room_joined", roomCode });
 
   try {
-    const gameId = await startGameForPlayers(hostConn, conn, "friend");
+    // The host may leave while the match is being saved (release_room does not
+    // wait for this join); the friend has then been told and the room is gone.
+    const gameId = await startGameForPlayers(hostConn, conn, "friend", () => friendRooms.get(roomCode) === room);
     console.log(`Friend match created in room ${roomCode} (game ${gameId})`);
     removeFriendRoom(roomCode);
   } catch (err) {
+    if (friendRooms.get(roomCode) !== room) {
+      // The room closed while the match was starting (the host left, or the
+      // code expired), and whoever closed it already told both players.
+      const reason = err instanceof MatchCancelledError ? "cancelled" : "failed";
+      console.log(`Friend match in room ${roomCode} ${reason} after the room closed`);
+      return;
+    }
     conn.friendRoomCode = null;
     console.error(`Failed to start friend room ${roomCode}:`, err);
     sendMessage(conn, {
@@ -940,16 +980,17 @@ async function handleResumeRoom(conn: PlayerConnection, roomCode: string): Promi
 }
 
 /**
- * The host left while their app was still reconnecting, so they had no open
- * connection to send leave_room on: close the code the server is holding for
- * them now, so a friend who tries it hears it is gone. Always answers, so the
- * app knows it can stop asking.
+ * The host left while their app was still reconnecting (or its connection had
+ * died unnoticed), so leave_room may never arrive: close the code the server
+ * is holding for them now, so a friend who tries it hears it is gone. A friend
+ * already joining is told the host left and their match does not start. Runs
+ * without waiting for the room's lock, which a join holds while it saves the
+ * match. Always answers, so the app knows it can stop asking.
  */
-async function handleReleaseRoom(conn: PlayerConnection, roomCode: string): Promise<void> {
+function handleReleaseRoom(conn: PlayerConnection, roomCode: string): void {
   const room = friendRooms.get(roomCode);
-  // A friend already in the room is starting a match; leave that to finish or fail.
-  if (room && isCodeRoomHostPlayer(room, conn) && room.guestId === null) {
-    removeFriendRoom(roomCode);
+  if (room && isCodeRoomHostPlayer(room, conn)) {
+    closeFriendRoomForHostLeaving(room);
   }
   sendMessage(conn, { type: "room_released", roomCode });
 }
@@ -1279,7 +1320,9 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
       break;
 
     case "release_room":
-      withLock(roomLocks, msg.roomCode, () => handleReleaseRoom(conn, msg.roomCode));
+      // Not behind the room lock: a join holding it may be saving a match
+      // that this release must stop.
+      handleReleaseRoom(conn, msg.roomCode);
       break;
 
     case "leave_room":
