@@ -53,6 +53,19 @@ describe("server message validation in the app", () => {
     expect(wsServerMessageSchema.safeParse({ type: "room_error", message: "x", code: "MADE_UP" }).success).toBe(false);
   });
 
+  it("needs the time left on a new room code, and on a room reopened after a friend left", () => {
+    expect(wsServerMessageSchema.safeParse({ type: "room_created", roomCode: "DUEL42", expiresInMs: 600_000 }).success).toBe(true);
+    expect(wsServerMessageSchema.safeParse({ type: "room_created", roomCode: "DUEL42" }).success).toBe(false);
+    expect(wsServerMessageSchema.safeParse({ type: "room_created", roomCode: "DUEL42", expiresInMs: -1 }).success).toBe(false);
+    expect(wsServerMessageSchema.safeParse({
+      type: "room_reopened",
+      roomCode: "DUEL42",
+      expiresInMs: 600_000,
+      message: "Friend left the room.",
+    }).success).toBe(true);
+    expect(wsServerMessageSchema.safeParse({ type: "room_reopened", roomCode: "DUEL42", message: "x" }).success).toBe(false);
+  });
+
   it("accepts errors and flow errors with optional fields", () => {
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "Rate limited, slow down", code: "RATE_LIMITED" }).success).toBe(true);
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "x" }).success).toBe(true);

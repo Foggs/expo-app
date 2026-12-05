@@ -381,6 +381,25 @@ function expireFriendRoom(roomCode: string, exceptId: string | null = null): voi
   removeFriendRoom(roomCode);
 }
 
+/**
+ * The friend who joined is gone but the host is still waiting: give the room
+ * a fresh lifetime and tell the host, so the time left they see matches it.
+ */
+function reopenFriendRoomForHost(room: FriendRoom, message: string): void {
+  const now = Date.now();
+  room.guestId = null;
+  room.expiresAt = now + friendRoomTtlMs;
+
+  const hostConn = getOpenConnection(room.hostId);
+  if (!hostConn || hostConn.friendRoomCode !== room.roomCode) return;
+  sendMessage(hostConn, {
+    type: "room_reopened",
+    roomCode: room.roomCode,
+    expiresInMs: room.expiresAt - now,
+    message,
+  });
+}
+
 function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void {
   const roomCode = conn.friendRoomCode;
   if (!roomCode) return;
@@ -409,16 +428,11 @@ function leaveFriendRoom(conn: PlayerConnection, notifyOtherPlayer = true): void
   }
 
   if (room.guestId === conn.id) {
-    room.guestId = null;
-    room.expiresAt = Date.now() + friendRoomTtlMs;
-
-    const hostConn = getOpenConnection(room.hostId);
-    if (notifyOtherPlayer && hostConn) {
-      sendMessage(hostConn, {
-        type: "room_error",
-        message: "Friend left the room.",
-        code: "STATE_BLOCKED",
-      });
+    if (notifyOtherPlayer) {
+      reopenFriendRoomForHost(room, "Friend left the room.");
+    } else {
+      room.guestId = null;
+      room.expiresAt = Date.now() + friendRoomTtlMs;
     }
     return;
   }
@@ -646,7 +660,7 @@ function handleCreateRoom(conn: PlayerConnection): void {
   friendRooms.set(roomCode, room);
   conn.friendRoomCode = roomCode;
 
-  sendMessage(conn, { type: "room_created", roomCode });
+  sendMessage(conn, { type: "room_created", roomCode, expiresInMs: friendRoomTtlMs });
 }
 
 async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise<void> {
@@ -773,20 +787,23 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
     console.log(`Friend match created in room ${roomCode} (game ${gameId})`);
     removeFriendRoom(roomCode);
   } catch (err) {
-    room.guestId = null;
     conn.friendRoomCode = null;
-    room.expiresAt = Date.now() + friendRoomTtlMs;
     console.error(`Failed to start friend room ${roomCode}:`, err);
     sendMessage(conn, {
       type: "room_error",
       message: "Failed to start room match.",
       code: "STATE_BLOCKED",
     });
-    sendMessage(hostConn, {
-      type: "room_error",
-      message: "Failed to start room match.",
-      code: "STATE_BLOCKED",
-    });
+    if (friendRooms.get(roomCode) === room && room.hostId === hostConn.id) {
+      // The host keeps the same code, now with a fresh lifetime.
+      reopenFriendRoomForHost(room, "Failed to start room match.");
+    } else {
+      sendMessage(hostConn, {
+        type: "room_error",
+        message: "Failed to start room match.",
+        code: "STATE_BLOCKED",
+      });
+    }
   }
 }
 
@@ -1337,15 +1354,7 @@ export function setupWebSocket(server: Server, options: WebSocketOptions = {}): 
         if (guestConn) {
           clearFriendRoomCode(guestConn, roomCode);
         }
-        room.guestId = null;
-        room.expiresAt = now + friendRoomTtlMs;
-        if (hostConn && hostConn.ws.readyState === WebSocket.OPEN) {
-          sendMessage(hostConn, {
-            type: "room_error",
-            message: "Friend disconnected from room.",
-            code: "STATE_BLOCKED",
-          });
-        }
+        reopenFriendRoomForHost(room, "Friend disconnected from room.");
       }
     }
   }, roomCleanupIntervalMs);

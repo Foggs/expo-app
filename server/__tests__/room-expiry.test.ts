@@ -189,6 +189,8 @@ describe("Friend room expiry", () => {
     const created = await host.take("room_created");
     const roomCode = created.roomCode as string;
     expect(roomCode).toMatch(/^[A-Z0-9]{6}$/);
+    // The host is told how long the code works, to show the time left.
+    expect(created.expiresInMs).toBe(FRIEND_ROOM_TTL_MS);
 
     // Still open while it has time left.
     await new Promise((resolveWait) => setTimeout(resolveWait, EARLY_CHECK_MS));
@@ -247,6 +249,43 @@ describe("Friend room expiry", () => {
     expect(await jackGame.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
 
     await Promise.all([ivySocial.close(), jackSocial.close(), ivyGame.close(), jackGame.close()]);
+  }, TEST_TIMEOUT_MS);
+
+  it("gives the host a fresh lifetime, and says so, when a friend joins and leaves", async () => {
+    const host = await Client.open(newDeviceToken());
+    host.send({ type: "create_room" });
+    const roomCode = (await host.take("room_created")).roomCode as string;
+    const originalExpiry = Date.now() + FRIEND_ROOM_TTL_MS;
+
+    // Most of the code's time is used up before a friend arrives.
+    await new Promise((resolveWait) => setTimeout(resolveWait, FRIEND_ROOM_TTL_MS - 600));
+
+    // The match cannot be stored, so the friend is sent back out of the room.
+    await appPool.query("ALTER TABLE games RENAME TO games_unavailable");
+    let reopened: ServerMessage;
+    const friend = await Client.open(newDeviceToken());
+    try {
+      friend.send({ type: "join_room", roomCode });
+      await host.take("room_joined");
+      reopened = await host.take("room_reopened");
+      expect(await friend.take("room_error")).toMatchObject({ message: "Failed to start room match." });
+    } finally {
+      await appPool.query("ALTER TABLE games_unavailable RENAME TO games");
+    }
+
+    // The host keeps the same code with its full time again, not what was left.
+    expect(reopened).toMatchObject({ type: "room_reopened", roomCode, message: "Failed to start room match." });
+    expect(reopened.expiresInMs).toBe(FRIEND_ROOM_TTL_MS);
+    expect(host.received("room_error")).toEqual([]);
+
+    // Past the original expiry, the code still works for the next friend.
+    await new Promise((resolveWait) => setTimeout(resolveWait, Math.max(0, originalExpiry - Date.now()) + 300));
+    expect(host.received("room_error")).toEqual([]);
+    const nextFriend = await Client.open(newDeviceToken());
+    nextFriend.send({ type: "join_room", roomCode });
+    await Promise.all([host.take("match_found"), nextFriend.take("match_found")]);
+
+    await Promise.all([host.close(), friend.close(), nextFriend.close()]);
   }, TEST_TIMEOUT_MS);
 
   describe("when a friend joins after the code expired but before cleanup", () => {

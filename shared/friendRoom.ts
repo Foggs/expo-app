@@ -23,3 +23,24 @@ export function normalizeRoomCode(input: string): string {
 export function isValidRoomCode(code: string): boolean {
   return ROOM_CODE_PATTERN.test(code);
 }
+
+
+/**
+ * How the time left on a shared invite code is shown while waiting for a
+ * friend. Seconds round up, so a fresh 10-minute code reads "10:00".
+ */
+export function describeRoomTimeLeft(msLeft: number): { text: string; accessibilityLabel: string } {
+  if (!(msLeft > 0)) {
+    return { text: "This code has expired", accessibilityLabel: "This code has expired" };
+  }
+  const totalSeconds = Math.ceil(msLeft / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  const text = `Code expires in ${minutes}:${String(seconds).padStart(2, "0")}`;
+  const spokenMinutes = Math.ceil(totalSeconds / 60);
+  const accessibilityLabel =
+    totalSeconds < 60
+      ? `Code expires in ${totalSeconds} ${totalSeconds === 1 ? "second" : "seconds"}`
+      : `Code expires in about ${spokenMinutes} ${spokenMinutes === 1 ? "minute" : "minutes"}`;
+  return { text, accessibilityLabel };
+}

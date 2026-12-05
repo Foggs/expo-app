@@ -48,8 +48,18 @@ export const wsServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("opponent_clear") }),
   z.object({ type: z.literal("opponent_undo") }),
   z.object({ type: z.literal("opponent_disconnected") }),
-  z.object({ type: z.literal("room_created"), roomCode: z.string() }),
+  z.object({
+    type: z.literal("room_created"),
+    roomCode: z.string(),
+    expiresInMs: z.number().nonnegative(),
+  }),
   z.object({ type: z.literal("room_joined"), roomCode: z.string() }),
+  z.object({
+    type: z.literal("room_reopened"),
+    roomCode: z.string(),
+    expiresInMs: z.number().nonnegative(),
+    message: z.string(),
+  }),
   z.object({
     type: z.literal("room_error"),
     message: z.string(),

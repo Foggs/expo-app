@@ -161,6 +161,8 @@ interface WebSocketContextValue {
   friendRoomStatus: FriendRoomStatus;
   friendRoomCode: string | null;
   friendRoomError: string | null;
+  /** Local time (ms) when the code this player is sharing stops working; null when unknown. */
+  friendRoomExpiresAt: number | null;
   lastError: FlowError | null;
   errorState: ErrorClass | null;
   canRetry: boolean;
@@ -222,6 +224,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     useState<FriendRoomStatus>("idle");
   const [friendRoomCode, setFriendRoomCode] = useState<string | null>(null);
   const [friendRoomError, setFriendRoomError] = useState<string | null>(null);
+  // Tied to the code it was reported for, so it never outlives that room.
+  const [friendRoomExpiry, setFriendRoomExpiry] = useState<{
+    roomCode: string;
+    expiresAt: number;
+  } | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const openingSocketRef = useRef(false);
@@ -365,6 +372,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         pendingRoomActionRef.current = null;
         setFriendRoomStatus("waiting_for_friend");
         setFriendRoomCode(msg.roomCode);
+        setFriendRoomExpiry({ roomCode: msg.roomCode, expiresAt: Date.now() + msg.expiresInMs });
         setFriendRoomError(null);
         break;
 
@@ -372,7 +380,18 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         pendingRoomActionRef.current = null;
         setFriendRoomStatus("waiting_for_friend");
         setFriendRoomCode(msg.roomCode);
+        setFriendRoomExpiry(null);
         setFriendRoomError(null);
+        break;
+
+      case "room_reopened":
+        // The friend who joined is gone; keep waiting with the same code,
+        // whose time the server just reset.
+        pendingRoomActionRef.current = null;
+        setFriendRoomStatus("waiting_for_friend");
+        setFriendRoomCode(msg.roomCode);
+        setFriendRoomExpiry({ roomCode: msg.roomCode, expiresAt: Date.now() + msg.expiresInMs });
+        setFriendRoomError(msg.message);
         break;
 
       case "room_error":
@@ -643,6 +662,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const matchStatus = flowStateToMatchStatus(flowSnapshot.stateId);
   const lastError = flowSnapshot.model.lastError;
   const errorState = flowStateToErrorState(flowSnapshot.stateId, flowSnapshot.model);
+  const friendRoomExpiresAt =
+    friendRoomStatus === "waiting_for_friend" &&
+    friendRoomCode !== null &&
+    friendRoomExpiry?.roomCode === friendRoomCode
+      ? friendRoomExpiry.expiresAt
+      : null;
   const canRetry = flowSnapshot.stateId === "error_recoverable" || flowSnapshot.stateId === "error_backoff";
 
   const dispatchFlow = useCallback((event: MatchFlowEvent) => {
@@ -860,6 +885,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       friendRoomStatus,
       friendRoomCode,
       friendRoomError,
+      friendRoomExpiresAt,
       lastError,
       errorState,
       canRetry,
@@ -891,6 +917,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       friendRoomStatus,
       friendRoomCode,
       friendRoomError,
+      friendRoomExpiresAt,
       lastError,
       errorState,
       canRetry,

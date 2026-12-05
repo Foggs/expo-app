@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Ionicons } from "@expo/vector-icons";
 import {
   AccessibilityInfo,
@@ -14,7 +14,11 @@ import {
   View,
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
-import { ROOM_CODE_LENGTH, ROOM_EXPIRED_WAITING_MESSAGE } from "@shared/friendRoom";
+import {
+  describeRoomTimeLeft,
+  ROOM_CODE_LENGTH,
+  ROOM_EXPIRED_WAITING_MESSAGE,
+} from "@shared/friendRoom";
 import BaseModal from "@/components/BaseModal";
 import type { FriendRoomStatus } from "@/contexts/WebSocketContext";
 import type { ThemeColors } from "@/hooks/useThemeColors";
@@ -29,6 +33,8 @@ export interface FriendsMatchModalProps {
   status: FriendRoomStatus;
   roomCode: string | null;
   roomError: string | null;
+  /** Local time (ms) when the shared code stops working; null hides the countdown. */
+  roomExpiresAt: number | null;
   roomInput: string;
   onRoomInputChange: (value: string) => void;
   onCreateRoom: () => void;
@@ -44,6 +50,7 @@ export default function FriendsMatchModal({
   status,
   roomCode,
   roomError,
+  roomExpiresAt,
   roomInput,
   onRoomInputChange,
   onCreateRoom,
@@ -183,6 +190,10 @@ export default function FriendsMatchModal({
               >
                 {roomCode}
               </Text>
+              {roomExpiresAt !== null ? (
+                // Keyed by the deadline so a reset (friend joined and left) starts a fresh count.
+                <RoomTimeLeft key={roomExpiresAt} expiresAt={roomExpiresAt} color={colors.textSecondary} />
+              ) : null}
             </View>
 
             <View style={styles.inviteActions}>
@@ -346,6 +357,27 @@ export default function FriendsMatchModal({
   );
 }
 
+/** Counts down the time left on the shared code, once a second. */
+function RoomTimeLeft({ expiresAt, color }: { expiresAt: number; color: string }) {
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= expiresAt) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [expiresAt]);
+
+  const { text, accessibilityLabel } = describeRoomTimeLeft(expiresAt - now);
+  return (
+    <Text style={[styles.timeLeftText, { color }]} accessibilityLabel={accessibilityLabel}>
+      {text}
+    </Text>
+  );
+}
+
 const styles = StyleSheet.create({
   card: {
     padding: 24,
@@ -381,6 +413,11 @@ const styles = StyleSheet.create({
     fontSize: 34,
     fontFamily: "Inter_700Bold",
     letterSpacing: 4,
+  },
+  timeLeftText: {
+    fontSize: 13,
+    fontFamily: "Inter_500Medium",
+    fontVariant: ["tabular-nums"],
   },
   waitingText: {
     fontSize: 13,

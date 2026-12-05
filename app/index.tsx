@@ -70,6 +70,7 @@ export default function HomeScreen() {
     friendRoomStatus,
     friendRoomCode,
     friendRoomError,
+    friendRoomExpiresAt,
     createFriendRoom,
     joinFriendRoom,
     leaveFriendRoom,
@@ -487,6 +488,7 @@ export default function HomeScreen() {
           status={friendRoomStatus}
           roomCode={friendRoomCode}
           roomError={friendRoomError}
+          roomExpiresAt={friendRoomExpiresAt}
           roomInput={friendRoomInput}
           onRoomInputChange={handleFriendRoomInput}
           onCreateRoom={handleCreateFriendRoom}

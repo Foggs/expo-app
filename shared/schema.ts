@@ -304,8 +304,14 @@ export type WsServerMessage =
   | { type: "opponent_stroke"; stroke: { id: string; path: string; color: string; strokeWidth: number } }
   | { type: "opponent_clear" }
   | { type: "opponent_undo" }
-  | { type: "room_created"; roomCode: string }
+  /** expiresInMs: how long the new code keeps working, so the host can see the time left. */
+  | { type: "room_created"; roomCode: string; expiresInMs: number }
   | { type: "room_joined"; roomCode: string }
+  /**
+   * The friend who joined left before the match started. The host is still in
+   * the room with the same code, whose time was reset to expiresInMs.
+   */
+  | { type: "room_reopened"; roomCode: string; expiresInMs: number; message: string }
   | {
       type: "room_error";
       message: string;
