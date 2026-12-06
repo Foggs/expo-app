@@ -193,6 +193,52 @@ describe("moderation notifications", () => {
     }
   });
 
+  it("accepts and processes a correctly signed alert at exactly 64 KiB", async () => {
+    const processAlert = vi.fn();
+    const server = createWebhookServer([signingSecret], processAlert);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+
+    const address = server.address() as AddressInfo;
+    const endpoint = `http://127.0.0.1:${address.port}/webhook`;
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const payload = {
+      event: "moderation.report.created",
+      idempotencyKey: "exact-limit-report-test",
+      padding: "",
+    };
+    const paddingBytes = 64 * 1024 - Buffer.byteLength(JSON.stringify(payload), "utf8");
+    payload.padding = "é".repeat(Math.floor(paddingBytes / 2))
+      + (paddingBytes % 2 === 0 ? "" : "x");
+    const body = JSON.stringify(payload);
+    const bodyBytes = Buffer.byteLength(body, "utf8");
+
+    try {
+      expect(bodyBytes).toBe(64 * 1024);
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-SketchDuel-Timestamp": timestamp,
+          "X-SketchDuel-Signature": signReceiverRequest(body, timestamp),
+        },
+        body,
+      });
+
+      expect(response.status).toBe(204);
+      expect(processAlert).toHaveBeenCalledOnce();
+      expect(processAlert).toHaveBeenCalledWith({
+        ...payload,
+      });
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+    }
+  });
+
   it("returns HTTP 413 for an oversized chunked stream without a length header", async () => {
     const processAlert = vi.fn();
     const server = createWebhookServer([signingSecret], processAlert);
