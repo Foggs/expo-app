@@ -81,6 +81,12 @@ interface GameRoom {
   totalRounds: number;
   status: string;
   completedAt: number | null;
+  /**
+   * True while the match is still being saved, before either player has been
+   * sent match_found. A player who goes meanwhile ends the game silently, and
+   * the save step marks the saved game abandoned once it finishes.
+   */
+  starting: boolean;
 }
 
 interface FriendRoom {
@@ -103,6 +109,12 @@ interface FriendRoom {
 
 const connections = new Map<string, PlayerConnection>();
 const matchmakingQueue: string[] = [];
+/**
+ * Players taken from the queue whose match is being saved. A player who
+ * leaves the queue meanwhile is removed, so a cancelled match does not put
+ * them back.
+ */
+const queueMatchesStarting = new Set<string>();
 const gameRooms = new Map<string, GameRoom>();
 const friendRooms = new Map<string, FriendRoom>();
 const gameLocks = new Map<string, Promise<void>>();
@@ -511,8 +523,9 @@ function abandonGame(conn: PlayerConnection, notifyOtherPlayer = true): void {
 
   const otherRole = playerRole === "player1" ? "player2" : "player1";
   const otherConn = room[otherRole];
+  // Nobody has been told about a match that is still being saved.
   const shouldNotifyOpponent =
-    notifyOtherPlayer && room.status !== "completed";
+    notifyOtherPlayer && !room.starting && room.status !== "completed";
 
   room[playerRole] = null;
 
@@ -529,9 +542,13 @@ function abandonGame(conn: PlayerConnection, notifyOtherPlayer = true): void {
   if (room.status !== "completed" && room.status !== "abandoned") {
     room.status = "abandoned";
     room.completedAt = Date.now();
-    storage.updateGame(gameId, { status: "abandoned" }).catch((err) => {
-      console.error(`Failed to mark game ${gameId} as abandoned:`, err);
-    });
+    // While the match is still being saved, the save step marks the game
+    // abandoned after its own write, so that write cannot land afterwards.
+    if (!room.starting) {
+      storage.updateGame(gameId, { status: "abandoned" }).catch((err) => {
+        console.error(`Failed to mark game ${gameId} as abandoned:`, err);
+      });
+    }
   }
 
   gameRooms.delete(gameId);
@@ -560,8 +577,9 @@ class MatchCancelledError extends Error {
 
 /**
  * `stillWanted` is checked after each save step: saving takes time, and a
- * player may leave meanwhile. If it returns false, the saved game is marked
- * abandoned, nobody is told about the match, and MatchCancelledError is thrown.
+ * player may leave meanwhile. If it returns false, or either player dropped or
+ * left the game while it was being saved, the saved game is marked abandoned,
+ * nobody is told about the match, and MatchCancelledError is thrown.
  */
 async function startGameForPlayers(
   player1: PlayerConnection,
@@ -589,6 +607,7 @@ async function startGameForPlayers(
       totalRounds: 3,
       status: "active",
       completedAt: null,
+      starting: true,
     };
 
     gameRooms.set(gameId, room);
@@ -599,7 +618,16 @@ async function startGameForPlayers(
     player2.playerRole = "player2";
 
     await storage.updateGame(gameId, { status: "active" });
-    if (!stillWanted()) throw new MatchCancelledError();
+    // A player who dropped or left during that write already ended the game
+    // (silently, as it was still starting): it is no longer in gameRooms.
+    const bothStillInGame =
+      gameRooms.get(gameId) === room &&
+      room.player1 === player1 &&
+      room.player2 === player2 &&
+      player1.gameId === gameId &&
+      player2.gameId === gameId;
+    if (!bothStillInGame || !stillWanted()) throw new MatchCancelledError();
+    room.starting = false;
     friendHub.playersChanged([player1.sessionKey, player2.sessionKey]);
   } catch (err) {
     // Roll back in-memory state so players are not left in a ghost game.
@@ -612,7 +640,9 @@ async function startGameForPlayers(
         player.playerRole = null;
       }
     }
-    if (err instanceof MatchCancelledError && gameId) {
+    if (gameId) {
+      // Nobody was told about this game; make sure it is not left looking
+      // like it is waiting or in play.
       const cancelledGameId = gameId;
       storage.updateGame(cancelledGameId, { status: "abandoned" }).catch((updateErr) => {
         console.error(`Failed to mark cancelled game ${cancelledGameId} as abandoned:`, updateErr);
@@ -654,6 +684,17 @@ async function startGameForPlayers(
   return gameId;
 }
 
+/** A player whose queue match was cancelled mid-save, still connected and still wanting a match. */
+function canReturnToQueue(player: PlayerConnection): boolean {
+  return (
+    getOpenConnection(player.id) === player &&
+    queueMatchesStarting.has(player.id) &&
+    !player.gameId &&
+    !player.friendRoomCode &&
+    !matchmakingQueue.includes(player.id)
+  );
+}
+
 let isMatchmaking = false;
 let matchmakingPending = false;
 
@@ -690,14 +731,34 @@ async function attemptMatchmaking(): Promise<void> {
         matchmakingQueue.splice(secondIndex, 1);
         matchmakingQueue.splice(firstIndex, 1);
 
+        queueMatchesStarting.add(p1.id);
+        queueMatchesStarting.add(p2.id);
         try {
-          const gameId = await startGameForPlayers(p1, p2, "queue");
+          // Either player may drop or leave the queue while the match is saved.
+          const bothStillWaiting = () =>
+            getOpenConnection(p1.id) === p1 &&
+            getOpenConnection(p2.id) === p2 &&
+            queueMatchesStarting.has(p1.id) &&
+            queueMatchesStarting.has(p2.id);
+          const gameId = await startGameForPlayers(p1, p2, "queue", bothStillWaiting);
           console.log(`Match created: ${p1.playerName} vs ${p2.playerName} (game ${gameId})`);
         } catch (err) {
+          if (err instanceof MatchCancelledError) {
+            // Whoever is still waiting goes back to the front of the queue,
+            // never having heard of this match.
+            const requeued = [p1, p2].filter(canReturnToQueue);
+            for (const player of requeued.reverse()) matchmakingQueue.unshift(player.id);
+            console.log(`Match ${p1.playerName} vs ${p2.playerName} cancelled while saving; requeued ${requeued.length}`);
+            continue;
+          }
           console.error("Failed to create match:", err);
-          matchmakingQueue.unshift(p2.id);
-          matchmakingQueue.unshift(p1.id);
+          for (const player of [p2, p1]) {
+            if (!matchmakingQueue.includes(player.id)) matchmakingQueue.unshift(player.id);
+          }
           break;
+        } finally {
+          queueMatchesStarting.delete(p1.id);
+          queueMatchesStarting.delete(p2.id);
         }
       }
     } while (matchmakingPending);
@@ -1321,6 +1382,7 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
 
     case "leave_queue":
       removeFromQueue(conn.id);
+      queueMatchesStarting.delete(conn.id);
       sendMessage(conn, { type: "queue_left" });
       break;
 

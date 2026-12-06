@@ -193,6 +193,58 @@ async function waitForNewGameStatus(earlierGameIds: string[], expected: string):
   return status;
 }
 
+/** Advisory lock key that the "mark active" trigger waits on. */
+const MARK_ACTIVE_LOCK_KEY = 8484;
+
+/**
+ * Holds open the second save step, which marks a new game active, while
+ * letting the first step (creating the game row) through: a temporary trigger
+ * makes that update wait for an advisory lock held by a separate connection.
+ * The update succeeds once `release` is called.
+ */
+async function holdMarkActive(): Promise<{ release: () => Promise<void> }> {
+  await appPool.query(`
+    CREATE OR REPLACE FUNCTION test_hold_mark_active() RETURNS trigger AS $$
+    BEGIN
+      PERFORM pg_advisory_xact_lock(${MARK_ACTIVE_LOCK_KEY});
+      RETURN NEW;
+    END $$ LANGUAGE plpgsql`);
+  await appPool.query(`
+    CREATE TRIGGER test_hold_mark_active BEFORE UPDATE ON games
+    FOR EACH ROW WHEN (NEW.status = 'active') EXECUTE FUNCTION test_hold_mark_active()`);
+
+  const lockPool = new Pool({ connectionString: database.databaseUrl, max: 1 });
+  const lock = await lockPool.connect();
+  await lock.query("BEGIN");
+  await lock.query("SELECT pg_advisory_xact_lock($1)", [MARK_ACTIVE_LOCK_KEY]);
+
+  let released = false;
+  return {
+    async release() {
+      if (released) return;
+      released = true;
+      try {
+        await lock.query("COMMIT");
+      } finally {
+        await lock.query("ROLLBACK").catch(() => undefined);
+        lock.release();
+        await lockPool.end();
+        await appPool.query("DROP TRIGGER IF EXISTS test_hold_mark_active ON games");
+        await appPool.query("DROP FUNCTION IF EXISTS test_hold_mark_active()");
+      }
+    },
+  };
+}
+
+/** Statuses of games saved since `earlierGameIds`. */
+async function newGameStatuses(earlierGameIds: string[]): Promise<string[]> {
+  const { rows } = await appPool.query<{ status: string }>(
+    "SELECT status FROM games WHERE NOT (id = ANY($1::varchar[]))",
+    [earlierGameIds],
+  );
+  return rows.map((row) => row.status);
+}
+
 async function existingGameIds(): Promise<string[]> {
   const { rows } = await appPool.query<{ id: string }>("SELECT id FROM games");
   return rows.map((row) => row.id);
@@ -762,6 +814,94 @@ describe("Friend room expiry", () => {
       expect(await friend.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
 
       await Promise.all([friend.close(), lateHost.close()]);
+    }, TEST_TIMEOUT_MS);
+  });
+  describe("when a player drops while the saved match is being marked active", () => {
+    beforeAll(() => startWebSocket(ROOM_CLEANUP_INTERVAL_MS));
+
+    it("does not tell the remaining queue player about the match, and keeps them queued", async () => {
+      const earlierGameIds = await existingGameIds();
+      const hold = await holdMarkActive();
+      const stayer = await Client.open(newDeviceToken());
+      const dropper = await Client.open(newDeviceToken());
+      try {
+        stayer.send({ type: "join_queue" });
+        await stayer.take("queue_joined");
+        dropper.send({ type: "join_queue" });
+        await dropper.take("queue_joined");
+
+        // The game row is saved; only marking it active is held up.
+        await waitForBlockedQuery();
+        expect(await newGameStatuses(earlierGameIds)).toEqual(["waiting"]);
+
+        // One player's phone loses its connection during that step.
+        await dropper.drop();
+        await wait(500);
+        expect(stayer.received("opponent_disconnected")).toEqual([]);
+      } finally {
+        await hold.release();
+      }
+
+      // The saved game is set aside, and the remaining player heard nothing.
+      expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
+      await wait(300);
+      expect(stayer.received("match_found")).toEqual([]);
+      expect(stayer.received("game_state")).toEqual([]);
+      expect(stayer.received("opponent_disconnected")).toEqual([]);
+      expect(stayer.received("error")).toEqual([]);
+
+      // They are still in the queue: the next player to arrive is matched with them.
+      const next = await Client.open(newDeviceToken());
+      next.send({ type: "join_queue" });
+      const [stayerMatch, nextMatch] = await Promise.all([stayer.take("match_found"), next.take("match_found")]);
+      expect(stayerMatch.gameId).toBe(nextMatch.gameId);
+      expect(await stayer.take("game_state")).toMatchObject({ gameId: stayerMatch.gameId, status: "active" });
+      expect(stayer.received("opponent_disconnected")).toEqual([]);
+
+      await Promise.all([stayer.close(), next.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("does not tell a friend room host about the match when the joining friend drops", async () => {
+      const host = await Client.open(newDeviceToken());
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      const friend = await Client.open(newDeviceToken());
+      const earlierGameIds = await existingGameIds();
+      const hold = await holdMarkActive();
+      let reopened: ServerMessage;
+      try {
+        friend.send({ type: "join_room", roomCode });
+        await Promise.all([host.take("room_joined"), friend.take("room_joined")]);
+
+        // The game row is saved; only marking it active is held up.
+        await waitForBlockedQuery();
+        expect(await newGameStatuses(earlierGameIds)).toEqual(["waiting"]);
+
+        // The friend's phone loses its connection during that step.
+        await friend.drop();
+        reopened = await host.take("room_reopened");
+      } finally {
+        await hold.release();
+      }
+
+      // The saved game is set aside; the host only hears that the friend left.
+      expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
+      await wait(300);
+      expect(reopened).toMatchObject({ type: "room_reopened", roomCode, message: "Friend left the room." });
+      expect(host.received("opponent_disconnected")).toEqual([]);
+      expect(host.received("match_found")).toEqual([]);
+      expect(host.received("game_state")).toEqual([]);
+      expect(host.received("room_reopened")).toEqual([]);
+      expect(host.received("room_error")).toEqual([]);
+
+      // The host's code still works for the next friend.
+      const nextFriend = await Client.open(newDeviceToken());
+      nextFriend.send({ type: "join_room", roomCode });
+      const [hostMatch, friendMatch] = await Promise.all([host.take("match_found"), nextFriend.take("match_found")]);
+      expect(hostMatch.gameId).toBe(friendMatch.gameId);
+      expect(host.received("opponent_disconnected")).toEqual([]);
+
+      await Promise.all([host.close(), nextFriend.close()]);
     }, TEST_TIMEOUT_MS);
   });
 });
