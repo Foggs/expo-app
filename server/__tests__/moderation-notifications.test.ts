@@ -239,6 +239,74 @@ describe("moderation notifications", () => {
     }
   });
 
+  it("accepts a correctly signed exact-limit alert over a chunked stream", async () => {
+    const processAlert = vi.fn();
+    const server = createWebhookServer([signingSecret], processAlert);
+    const receivedHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    server.on("request", (request) => receivedHeaders.push(request.headers));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const { port } = server.address() as AddressInfo;
+    const timestamp = Math.floor(Date.now() / 1000).toString();
+    const payload = {
+      event: "moderation.report.created",
+      idempotencyKey: "exact-limit-chunked-report-test",
+      padding: "",
+    };
+    const paddingBytes = 64 * 1024 - Buffer.byteLength(JSON.stringify(payload), "utf8");
+    payload.padding = "é".repeat(Math.floor(paddingBytes / 2))
+      + (paddingBytes % 2 === 0 ? "" : "x");
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+
+    try {
+      expect(body.length).toBe(64 * 1024);
+      const response = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+        const request = httpRequest({
+          host: "127.0.0.1",
+          port,
+          path: "/webhook",
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Transfer-Encoding": "chunked",
+            "X-SketchDuel-Timestamp": timestamp,
+            "X-SketchDuel-Signature": signReceiverRequest(body.toString("utf8"), timestamp),
+          },
+        });
+        request.on("response", (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => resolve({
+            status: res.statusCode ?? 0,
+            text: Buffer.concat(chunks).toString("utf8"),
+          }));
+        });
+        request.on("error", reject);
+        expect(request.getHeader("content-length")).toBeUndefined();
+
+        const chunkSize = 8 * 1024;
+        for (let offset = 0; offset < body.length; offset += chunkSize) {
+          request.write(body.subarray(offset, offset + chunkSize));
+        }
+        request.end();
+      });
+
+      expect(receivedHeaders).toHaveLength(1);
+      expect(receivedHeaders[0]["content-length"]).toBeUndefined();
+      expect(receivedHeaders[0]["transfer-encoding"]).toBe("chunked");
+      expect(response.status).toBe(204);
+      expect(response.text).toBe("");
+      expect(processAlert).toHaveBeenCalledOnce();
+      expect(processAlert).toHaveBeenCalledWith(payload);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      });
+    }
+  });
+
   it("returns HTTP 413 for an oversized chunked stream without a length header", async () => {
     const processAlert = vi.fn();
     const server = createWebhookServer([signingSecret], processAlert);
