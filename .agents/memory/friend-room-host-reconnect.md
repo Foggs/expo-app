@@ -17,3 +17,5 @@ A host who leaves a code they created cannot trust leave_room to arrive (the app
 
 **Drops while a match is "starting":** a match is saved in two steps (create row, then mark active) and the game room exists during the second. A player who goes then ends the game silently (nobody was told about it yet); the save step itself marks the row abandoned afterwards, so its own "active" write cannot overwrite that. Queue matches put the remaining player back at the front of the queue unless they left it meanwhile.
 **Testing that second step:** a table lock blocks the insert too, so it cannot hold just the update. Instead add a temporary BEFORE UPDATE trigger (only when the new status is active) that waits on an advisory lock held by a separate connection; drop the trigger afterwards.
+
+**Host drops mid-save:** a friend already joining means the code is not held, so the room closes and the friend hears only "Host left the room." The game-room side of the same drop must stay silent while the match is still starting, or the friend also gets opponent_disconnected (two screens). Tests cover both save steps.

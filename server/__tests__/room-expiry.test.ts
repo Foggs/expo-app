@@ -786,6 +786,69 @@ describe("Friend room expiry", () => {
 
       await Promise.all([host.close(), friend.close(), otherFriend.close(), nextHost.close()]);
     }, TEST_TIMEOUT_MS);
+    it("tells a joining friend once that the host left when the host's connection drops while the match is being saved", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      const friend = await Client.open(newDeviceToken());
+      const earlierGameIds = await existingGameIds();
+
+      // The friend is only in the room while the match is being saved, so hold
+      // that step open with a table lock from a separate connection. The save
+      // succeeds once the lock is released, so only the host's drop can stop it.
+      const lockPool = new Pool({ connectionString: database.databaseUrl, max: 1 });
+      const lock = await lockPool.connect();
+      try {
+        await lock.query("BEGIN");
+        await lock.query("LOCK TABLE games IN ACCESS EXCLUSIVE MODE");
+
+        friend.send({ type: "join_room", roomCode });
+        await Promise.all([host.take("room_joined"), friend.take("room_joined")]);
+        await waitForBlockedQuery();
+
+        // The host's phone loses its connection. A friend is already joining,
+        // so the code is not held for the host: the room closes at once.
+        await host.drop();
+        expect(await friend.take("room_error")).toEqual({
+          type: "room_error",
+          message: "Host left the room.",
+          code: "STATE_BLOCKED",
+        });
+
+        await lock.query("COMMIT");
+      } finally {
+        await lock.query("ROLLBACK").catch(() => undefined);
+        lock.release();
+        await lockPool.end();
+      }
+
+      // The saved game is set aside; the friend heard only that the host left.
+      expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
+      await wait(300);
+      expect(friend.received("room_error")).toEqual([]);
+      expect(friend.received("opponent_disconnected")).toEqual([]);
+      expect(friend.received("match_found")).toEqual([]);
+      expect(friend.received("game_state")).toEqual([]);
+
+      // The host cannot take the code back, and nobody else can use it.
+      const returned = await Client.open(hostToken);
+      returned.send({ type: "resume_room", roomCode });
+      expect(await returned.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+      const otherFriend = await Client.open(newDeviceToken());
+      otherFriend.send({ type: "join_room", roomCode });
+      expect(await otherFriend.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+
+      // The friend is free to play someone else.
+      const nextHost = await Client.open(newDeviceToken());
+      nextHost.send({ type: "create_room" });
+      const nextRoomCode = (await nextHost.take("room_created")).roomCode as string;
+      friend.send({ type: "join_room", roomCode: nextRoomCode });
+      await Promise.all([nextHost.take("match_found"), friend.take("match_found")]);
+      expect(friend.received("opponent_disconnected")).toEqual([]);
+
+      await Promise.all([friend.close(), returned.close(), otherFriend.close(), nextHost.close()]);
+    }, TEST_TIMEOUT_MS);
   });
 
   describe("when the host's reconnect window ends before cleanup runs", () => {
@@ -902,6 +965,60 @@ describe("Friend room expiry", () => {
       expect(host.received("opponent_disconnected")).toEqual([]);
 
       await Promise.all([host.close(), nextFriend.close()]);
+    }, TEST_TIMEOUT_MS);
+
+    it("tells a joining friend only that the host left when the host's connection drops", async () => {
+      const hostToken = newDeviceToken();
+      const host = await Client.open(hostToken);
+      host.send({ type: "create_room" });
+      const roomCode = (await host.take("room_created")).roomCode as string;
+      const friend = await Client.open(newDeviceToken());
+      const earlierGameIds = await existingGameIds();
+      const hold = await holdMarkActive();
+      try {
+        friend.send({ type: "join_room", roomCode });
+        await Promise.all([host.take("room_joined"), friend.take("room_joined")]);
+
+        // The game row is saved and both players are in the game room; only
+        // marking it active is held up.
+        await waitForBlockedQuery();
+        expect(await newGameStatuses(earlierGameIds)).toEqual(["waiting"]);
+
+        // The host's phone loses its connection during that step. Leaving the
+        // room and leaving the game both happen; the friend hears one of them.
+        await host.drop();
+        expect(await friend.take("room_error")).toEqual({
+          type: "room_error",
+          message: "Host left the room.",
+          code: "STATE_BLOCKED",
+        });
+        await wait(300);
+        expect(friend.received("opponent_disconnected")).toEqual([]);
+      } finally {
+        await hold.release();
+      }
+
+      // The saved game is set aside, and nothing else reaches the friend.
+      expect(await waitForNewGameStatus(earlierGameIds, "abandoned")).toBe("abandoned");
+      await wait(300);
+      expect(friend.received("room_error")).toEqual([]);
+      expect(friend.received("opponent_disconnected")).toEqual([]);
+      expect(friend.received("match_found")).toEqual([]);
+      expect(friend.received("game_state")).toEqual([]);
+      expect(friend.received("error")).toEqual([]);
+
+      // The code is gone, and the friend is free to play someone else.
+      const returned = await Client.open(hostToken);
+      returned.send({ type: "resume_room", roomCode });
+      expect(await returned.take("room_error")).toMatchObject({ code: "ROOM_NOT_FOUND" });
+      const nextHost = await Client.open(newDeviceToken());
+      nextHost.send({ type: "create_room" });
+      const nextRoomCode = (await nextHost.take("room_created")).roomCode as string;
+      friend.send({ type: "join_room", roomCode: nextRoomCode });
+      await Promise.all([nextHost.take("match_found"), friend.take("match_found")]);
+      expect(friend.received("opponent_disconnected")).toEqual([]);
+
+      await Promise.all([friend.close(), returned.close(), nextHost.close()]);
     }, TEST_TIMEOUT_MS);
   });
 });
