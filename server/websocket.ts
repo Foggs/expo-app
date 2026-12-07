@@ -115,6 +115,25 @@ const matchmakingQueue: string[] = [];
  * them back.
  */
 const queueMatchesStarting = new Set<string>();
+
+/**
+ * While a player's queue match is being saved they are in neither the queue
+ * nor a game yet, so requests to search again or enter a room are refused:
+ * accepting them would leave the player both playing and waiting.
+ */
+function refuseIfQueueMatchStarting(conn: PlayerConnection, reply: "queue" | "room"): boolean {
+  if (!queueMatchesStarting.has(conn.id)) return false;
+  if (reply === "queue") {
+    sendMessage(conn, { type: "error", message: "Already in queue", code: "ALREADY_IN_QUEUE" });
+  } else {
+    sendMessage(conn, {
+      type: "room_error",
+      message: "Your match is starting.",
+      code: "STATE_BLOCKED",
+    });
+  }
+  return true;
+}
 const gameRooms = new Map<string, GameRoom>();
 const friendRooms = new Map<string, FriendRoom>();
 const gameLocks = new Map<string, Promise<void>>();
@@ -777,6 +796,7 @@ function handleCreateRoom(conn: PlayerConnection): void {
     });
     return;
   }
+  if (refuseIfQueueMatchStarting(conn, "room")) return;
 
   removeFromQueue(conn.id);
   leaveFriendRoom(conn, true);
@@ -818,6 +838,7 @@ async function handleJoinRoom(conn: PlayerConnection, roomCode: string): Promise
     });
     return;
   }
+  if (refuseIfQueueMatchStarting(conn, "room")) return;
 
   const now = Date.now();
   if (now > conn.roomJoinReset) {
@@ -1015,6 +1036,7 @@ async function handleResumeRoom(conn: PlayerConnection, roomCode: string): Promi
     });
     return;
   }
+  if (refuseIfQueueMatchStarting(conn, "room")) return;
 
   const now = Date.now();
   const room = friendRooms.get(roomCode);
@@ -1369,6 +1391,7 @@ function dispatchMessage(conn: PlayerConnection, msg: WsClientMessage): void {
         });
         return;
       }
+      if (refuseIfQueueMatchStarting(conn, "queue")) return;
       if (matchmakingQueue.includes(conn.id)) {
         sendMessage(conn, { type: "error", message: "Already in queue", code: "ALREADY_IN_QUEUE" });
         return;

@@ -1022,3 +1022,77 @@ describe("Friend room expiry", () => {
     }, TEST_TIMEOUT_MS);
   });
 });
+
+describe("Queue match being saved", () => {
+  beforeAll(() => startWebSocket(ROOM_CLEANUP_INTERVAL_MS, { friendRoomTtlMs: RECONNECT_ROOM_TTL_MS }));
+
+  it("keeps a player who searches again out of the queue and rooms, and matches them once", async () => {
+    const earlierGameIds = await existingGameIds();
+    // A friend's code for the re-searching player to try mid-save.
+    const friendHost = await Client.open(newDeviceToken());
+    friendHost.send({ type: "create_room" });
+    const roomCode = (await friendHost.take("room_created")).roomCode as string;
+
+    const searcher = await Client.open(newDeviceToken());
+    const opponent = await Client.open(newDeviceToken());
+
+    // Hold open the first save step (creating the game row) with a table lock
+    // from a separate connection. The save succeeds once the lock is released.
+    const lockPool = new Pool({ connectionString: database.databaseUrl, max: 1 });
+    const lock = await lockPool.connect();
+    try {
+      await lock.query("BEGIN");
+      await lock.query("LOCK TABLE games IN ACCESS EXCLUSIVE MODE");
+
+      searcher.send({ type: "join_queue" });
+      await searcher.take("queue_joined");
+      opponent.send({ type: "join_queue" });
+      await opponent.take("queue_joined");
+      await waitForBlockedQuery();
+
+      // The app searches again (a double tap), and tries a room, while the
+      // match is being saved.
+      searcher.send({ type: "join_queue" });
+      expect(await searcher.take("error")).toEqual({
+        type: "error",
+        message: "Already in queue",
+        code: "ALREADY_IN_QUEUE",
+      });
+      searcher.send({ type: "create_room" });
+      expect(await searcher.take("room_error")).toMatchObject({ code: "STATE_BLOCKED" });
+      searcher.send({ type: "join_room", roomCode });
+      expect(await searcher.take("room_error")).toMatchObject({ code: "STATE_BLOCKED" });
+      expect(searcher.received("queue_joined")).toEqual([]);
+      expect(friendHost.received("room_joined")).toEqual([]);
+
+      await lock.query("COMMIT");
+    } finally {
+      await lock.query("ROLLBACK").catch(() => undefined);
+      lock.release();
+      await lockPool.end();
+    }
+
+    // The match goes ahead as normal.
+    const [searcherMatch, opponentMatch] = await Promise.all([searcher.take("match_found"), opponent.take("match_found")]);
+    expect(searcherMatch.gameId).toBe(opponentMatch.gameId);
+    expect(await searcher.take("game_state")).toMatchObject({ gameId: searcherMatch.gameId, status: "active" });
+    expect(await newGameStatuses(earlierGameIds)).toEqual(["active"]);
+
+    // The searcher is not left in the queue: the next player to search waits
+    // instead of being matched with them a second time.
+    const next = await Client.open(newDeviceToken());
+    next.send({ type: "join_queue" });
+    await next.take("queue_joined");
+    await wait(500);
+    expect(next.received("match_found")).toEqual([]);
+    expect(searcher.received("match_found")).toEqual([]);
+    expect(searcher.received("room_created")).toEqual([]);
+    expect(searcher.received("room_joined")).toEqual([]);
+    expect(friendHost.received("room_joined")).toEqual([]);
+    expect(await newGameStatuses(earlierGameIds)).toEqual(["active"]);
+
+    next.send({ type: "leave_queue" });
+    await next.take("queue_left");
+    await Promise.all([friendHost.close(), searcher.close(), opponent.close(), next.close()]);
+  }, TEST_TIMEOUT_MS);
+});
