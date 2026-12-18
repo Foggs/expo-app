@@ -14,11 +14,7 @@ import {
   View,
 } from "react-native";
 import * as Clipboard from "expo-clipboard";
-import {
-  describeRoomTimeLeft,
-  ROOM_CODE_LENGTH,
-  ROOM_EXPIRED_WAITING_MESSAGE,
-} from "@shared/friendRoom";
+import { describeRoomTimeLeft, ROOM_CODE_LENGTH } from "@shared/friendRoom";
 import BaseModal from "@/components/BaseModal";
 import type { FriendRoomStatus } from "@/contexts/WebSocketContext";
 import type { ThemeColors } from "@/hooks/useThemeColors";
@@ -33,6 +29,8 @@ export interface FriendsMatchModalProps {
   status: FriendRoomStatus;
   roomCode: string | null;
   roomError: string | null;
+  /** The code this player was sharing expired: offer a fresh one. */
+  codeExpired: boolean;
   /** Local time (ms) when the shared code stops working; null hides the countdown. */
   roomExpiresAt: number | null;
   roomInput: string;
@@ -50,6 +48,7 @@ export default function FriendsMatchModal({
   status,
   roomCode,
   roomError,
+  codeExpired,
   roomExpiresAt,
   roomInput,
   onRoomInputChange,
@@ -62,8 +61,6 @@ export default function FriendsMatchModal({
   // Reconnecting keeps the code on screen: it still works once we are back.
   const isReconnecting = status === "reconnecting";
   const isWaiting = status === "waiting_for_friend" || isReconnecting;
-  // The code this player was sharing stopped working: offer a fresh one.
-  const codeExpired = roomError === ROOM_EXPIRED_WAITING_MESSAGE;
   const createLabel = codeExpired ? "Create New Invite Code" : "Create Invite Code";
   const inviteLink = roomCode ? createFriendInviteLink(roomCode) : null;
   const inviteMessage =

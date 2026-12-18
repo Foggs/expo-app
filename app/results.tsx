@@ -15,7 +15,7 @@ import ResultsRoundGallery from "@/components/ResultsRoundGallery";
 import ResultsStatsCard from "@/components/ResultsStatsCard";
 import ContentSafetyActions from "@/components/ContentSafetyActions";
 import { useSocial } from "@/contexts/SocialContext";
-import { resultsMayClose } from "@/lib/social/inviteMatchGuard";
+import { resultsMayClose } from "@/lib/social/resultsNavigation";
 import { useScreenPadding } from "@/hooks/useScreenPadding";
 import { useThemeColors } from "@/hooks/useThemeColors";
 import {

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { releaseHeldRoom, roomCodeToReleaseOnLeave } from "../releaseHeldRoom";
+import { releaseHeldRoom } from "../releaseHeldRoom";
 
 class FakeSocket {
   sent: unknown[] = [];
@@ -112,21 +112,5 @@ describe("releaseHeldRoom", () => {
     expect(sockets[0].closed).toBe(true);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sockets).toHaveLength(1);
-  });
-});
-
-describe("roomCodeToReleaseOnLeave", () => {
-  it("releases a code the host created even when the connection still looks open", () => {
-    // The connection may have died silently, so leave_room may never arrive.
-    expect(roomCodeToReleaseOnLeave({ resumingRoomCode: null, hostedRoomCode: "DUEL42" })).toBe("DUEL42");
-  });
-
-  it("releases the code being taken back after a dropped connection", () => {
-    expect(roomCodeToReleaseOnLeave({ resumingRoomCode: "DUEL42", hostedRoomCode: null })).toBe("DUEL42");
-    expect(roomCodeToReleaseOnLeave({ resumingRoomCode: "DUEL42", hostedRoomCode: "DUEL42" })).toBe("DUEL42");
-  });
-
-  it("releases nothing for a player who did not create the room", () => {
-    expect(roomCodeToReleaseOnLeave({ resumingRoomCode: null, hostedRoomCode: null })).toBeNull();
   });
 });

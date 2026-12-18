@@ -9,18 +9,6 @@
  * anyway. The release is harmless when leave_room did arrive.
  */
 
-/**
- * Which code, if any, to release on a separate connection when the player
- * leaves: the code being taken back after a dropped connection, otherwise the
- * code this player created and is waiting in.
- */
-export function roomCodeToReleaseOnLeave(state: {
-  resumingRoomCode: string | null;
-  hostedRoomCode: string | null;
-}): string | null {
-  return state.resumingRoomCode ?? state.hostedRoomCode;
-}
-
 const FIRST_RETRY_DELAY_MS = 500;
 const MAX_RETRY_DELAY_MS = 5_000;
 /** How long one connection may take to answer before it is dropped and retried. */

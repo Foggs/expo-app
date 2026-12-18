@@ -178,6 +178,7 @@ function FriendsView({ colors, isDark }: { colors: ThemeColors; isDark: boolean 
         status="waiting_for_friend"
         roomCode="DUEL42"
         roomError={null}
+        codeExpired={false}
         roomExpiresAt={null}
         roomInput=""
         onRoomInputChange={NOOP}
