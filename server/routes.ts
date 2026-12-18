@@ -28,85 +28,13 @@ import {
 } from "./gameCenterVerifier";
 import { moderationPage } from "./moderation-page";
 import {
-  getModerationNotificationStatus,
-  ModerationNotificationError,
-  sendModerationNotification,
-} from "./moderation-notifications";
+  createModerationAlerts,
+  createModerationWebhookSender,
+  readModerationWebhookConfig,
+  type ModerationAlerts,
+} from "./moderationAlerts";
 
 const GALLERY_MAX_BODY_SIZE = 2 * 1024 * 1024; // 2MB
-const REPORT_NOTIFICATION_MAX_ATTEMPTS = 3;
-const REPORT_NOTIFICATION_RETRY_DELAYS_MS = [500, 1_500] as const;
-let isResumingModerationReportAlerts = false;
-let nextModerationAlertScanErrorLogAt = 0;
-
-async function deliverReportAlert(reportId: string): Promise<"delivered" | "failed" | "pending" | "unknown"> {
-  let attempt: number | undefined;
-  try {
-    attempt = await storage.claimPendingModerationReportAlertAttempt(reportId);
-  } catch (error) {
-    console.error("Could not claim a pending moderation report notification.");
-    return "pending";
-  }
-  if (attempt === undefined) return "pending";
-
-  try {
-    await sendModerationNotification("report_created", reportId);
-  } catch (error) {
-    const failureKind = error instanceof ModerationNotificationError ? error.kind : "permanent";
-    const exhausted = attempt !== undefined && attempt >= REPORT_NOTIFICATION_MAX_ATTEMPTS;
-    const shouldRetry = failureKind === "transient" && !exhausted;
-    try {
-      const nextAttemptAt = shouldRetry
-        ? new Date(Date.now() + REPORT_NOTIFICATION_RETRY_DELAYS_MS[attempt - 1])
-        : null;
-      await storage.updateModerationReportAlertDeliveryStatus(
-        reportId,
-        shouldRetry ? "pending" : "failed",
-        nextAttemptAt,
-      );
-    } catch {
-      // The claim lease lets the worker recover if this status update fails or the process exits.
-      console.error("Could not record moderation report notification delivery failure.");
-    }
-    console.warn(`Moderation report notification delivery failed (${failureKind}; attempt ${attempt}).`);
-    return shouldRetry ? "pending" : "failed";
-  }
-  try {
-    await storage.updateModerationReportAlertDeliveryStatus(reportId, "delivered", null);
-    return "delivered";
-  } catch {
-    // Do not mark a successfully sent alert as failed; that could invite a duplicate retry.
-    console.error("Could not record successful moderation report notification delivery.");
-    return "unknown";
-  }
-}
-
-export async function resumePendingModerationReportAlerts(): Promise<void> {
-  if (isResumingModerationReportAlerts) return;
-  isResumingModerationReportAlerts = true;
-  try {
-    const deliveries = await storage.getDueModerationReportAlertDeliveries();
-    for (const delivery of deliveries) {
-      if (delivery.alertDeliveryAttempts >= REPORT_NOTIFICATION_MAX_ATTEMPTS) {
-        try {
-          await storage.updateModerationReportAlertDeliveryStatus(delivery.id, "failed", null);
-        } catch {
-          console.error("Could not mark an exhausted moderation report notification as failed.");
-        }
-        continue;
-      }
-      await deliverReportAlert(delivery.id);
-    }
-  } catch {
-    if (Date.now() >= nextModerationAlertScanErrorLogAt) {
-      console.error("Could not load pending moderation report notifications.");
-      nextModerationAlertScanErrorLogAt = Date.now() + 60_000;
-    }
-  } finally {
-    isResumingModerationReportAlerts = false;
-  }
-}
-
 function asyncHandler(fn: (req: Request, res: Response, next: NextFunction) => Promise<void>) {
   return (req: Request, res: Response, next: NextFunction) => {
     fn(req, res, next).catch(next);
@@ -132,10 +60,21 @@ export type RegisterRoutesOptions = {
   gameCenterVerifier?: GameCenterVerifier;
   /** Game Center link attempts allowed per IP per minute. Defaults to 10. */
   identityLinksPerMinute?: number;
+  /** Moderator alerts for new reports. Defaults to the webhook configured in the environment. */
+  moderationAlerts?: ModerationAlerts;
 };
+
+/** Moderator alerts using the real storage and the webhook configured in the environment. */
+export function createDefaultModerationAlerts(): ModerationAlerts {
+  return createModerationAlerts({
+    storage,
+    sender: createModerationWebhookSender(readModerationWebhookConfig(process.env)),
+  });
+}
 
 export async function registerRoutes(app: Express, options: RegisterRoutesOptions = {}): Promise<Server> {
   const gameCenterVerifier = options.gameCenterVerifier ?? createDefaultGameCenterVerifier();
+  const moderationAlerts = options.moderationAlerts ?? createDefaultModerationAlerts();
 
   // The game REST endpoints are unauthenticated debugging helpers; the app
   // plays games exclusively over the WebSocket. Never expose them in
@@ -468,7 +407,7 @@ export async function registerRoutes(app: Express, options: RegisterRoutesOption
         });
       }
 
-      void deliverReportAlert(reportId);
+      void moderationAlerts.deliver(reportId);
 
       res.status(201).json({ message: "Report received. Thank you for helping keep SketchDuel safe." });
     }),
@@ -529,7 +468,7 @@ export async function registerRoutes(app: Express, options: RegisterRoutesOption
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      res.json({ status: getModerationNotificationStatus() });
+      res.json({ status: moderationAlerts.status() });
     },
   );
 
@@ -541,10 +480,10 @@ export async function registerRoutes(app: Express, options: RegisterRoutesOption
         return;
       }
       try {
-        await sendModerationNotification("test");
+        await moderationAlerts.sendTest();
         res.json({ message: "Test notification delivered." });
       } catch {
-        const status = getModerationNotificationStatus();
+        const status = moderationAlerts.status();
         res.status(status === "configured" ? 502 : 503).json({
           message: status === "configured" || status === "signing_secret_missing"
             ? "The notification destination did not accept the test."
@@ -562,17 +501,15 @@ export async function registerRoutes(app: Express, options: RegisterRoutesOption
         return;
       }
       const reportId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
-      const claimed = await storage.claimFailedModerationReportAlertRetry(reportId);
-      if (!claimed) {
-        const currentStatus = await storage.getModerationReportAlertDeliveryStatus(reportId);
-        if (currentStatus === undefined) {
-          res.status(404).json({ message: "Report not found" });
-          return;
-        }
+      const deliveryResult = await moderationAlerts.retryFailed(reportId);
+      if (deliveryResult === "not_found") {
+        res.status(404).json({ message: "Report not found" });
+        return;
+      }
+      if (deliveryResult === "not_failed") {
         res.status(409).json({ message: "Only failed report alerts can be retried." });
         return;
       }
-      const deliveryResult = await deliverReportAlert(reportId);
       if (deliveryResult === "failed") {
         res.status(502).json({ message: "Report alert delivery failed. You can try again." });
         return;

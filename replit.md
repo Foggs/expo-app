@@ -66,6 +66,7 @@ Preferred communication style: Simple, everyday language.
 - **Input Validation**: Zod schemas for all WebSocket messages and gallery submissions, SVG path sanitization, hex color validation.
 - **Gallery Ownership**: Drawings are owned by the saving player's key (Game Center account or device); legacy rows are matched by a hash of the stored device token.
 - **Player Identity**: iOS signs into Game Center automatically (`modules/game-center` native module, `contexts/PlayerIdentityContext.tsx`). The server verifies Apple's identity proof (`server/gameCenterVerifier.ts`) and links the device key to the account, so blocks, reports, matchmaking and gallery ownership follow the player across iPhones. Devices without Game Center keep their device identity. See `docs/game-center.md`.
+- **Moderation Alerts**: `server/moderationAlerts.ts` owns report alerts end to end: the signed webhook sender (config passed in; `readModerationWebhookConfig` reads the env), claiming attempts, retry delays, the attempt limit (`MODERATION_ALERT_MAX_ATTEMPTS`, also passed to the storage claim query), resuming after restart, and moderator retries. Routes and `server/index.ts` share one instance. Tests inject in-memory storage and a fake sender (`moderation-notification-retry.test.ts`). See `docs/content-moderation.md`.
 - **CORS & WebSocket Origin**: Dynamic and secure origin validation.
 - **Game Abandonment**: Database status updates for disconnected players.
 - **Matchmaking Timeout**: Accurate tracking of queue wait time.

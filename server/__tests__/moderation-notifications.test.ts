@@ -8,10 +8,24 @@ import {
   verifySketchDuelSignature,
 } from "../../docs/moderation-webhook-receiver.mjs";
 import {
-  getModerationNotificationStatus,
+  createModerationWebhookSender,
   ModerationNotificationError,
-  sendModerationNotification,
-} from "../moderation-notifications";
+  readModerationWebhookConfig,
+} from "../moderationAlerts";
+
+// The sender is built from the environment as the server builds it, at the
+// moment of each call, so each test can set its own webhook settings.
+function currentSender() {
+  return createModerationWebhookSender(readModerationWebhookConfig(process.env));
+}
+
+function getModerationNotificationStatus() {
+  return currentSender().status();
+}
+
+function sendModerationNotification(kind: "report_created" | "test", reportId?: string): Promise<void> {
+  return kind === "test" ? currentSender().sendTest() : currentSender().sendReportAlert(reportId!);
+}
 
 describe("moderation notifications", () => {
   afterEach(() => {

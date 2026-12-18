@@ -114,7 +114,8 @@ export interface IStorage {
   }): Promise<string>;
   getModerationReports(limit?: number): Promise<(typeof moderationReports.$inferSelect)[]>;
   getDueModerationReportAlertDeliveries(limit?: number): Promise<Pick<typeof moderationReports.$inferSelect, "id" | "alertDeliveryAttempts">[]>;
-  claimPendingModerationReportAlertAttempt(id: string): Promise<number | undefined>;
+  /** Counts one more attempt for a due pending alert, unless it already used `maxAttempts`. Returns the attempt number. */
+  claimPendingModerationReportAlertAttempt(id: string, maxAttempts: number): Promise<number | undefined>;
   getModerationReportAlertDeliveryStatus(id: string): Promise<string | undefined>;
   claimFailedModerationReportAlertRetry(id: string): Promise<boolean>;
   updateModerationReportAlertDeliveryStatus(
@@ -515,7 +516,7 @@ export class DatabaseStorage implements IStorage {
       .limit(limit);
   }
 
-  async claimPendingModerationReportAlertAttempt(id: string): Promise<number | undefined> {
+  async claimPendingModerationReportAlertAttempt(id: string, maxAttempts: number): Promise<number | undefined> {
     const now = new Date();
     // A short lease recovers work if the process exits while the webhook request is in flight.
     const leaseUntil = new Date(now.getTime() + 7_000);
@@ -528,7 +529,7 @@ export class DatabaseStorage implements IStorage {
         eq(moderationReports.id, id),
         eq(moderationReports.alertDeliveryStatus, "pending"),
         lte(moderationReports.alertDeliveryNextAttemptAt, now),
-        sql`${moderationReports.alertDeliveryAttempts} < 3`,
+        lt(moderationReports.alertDeliveryAttempts, maxAttempts),
       ))
       .returning({ attempts: moderationReports.alertDeliveryAttempts });
     return rows[0]?.attempts;
