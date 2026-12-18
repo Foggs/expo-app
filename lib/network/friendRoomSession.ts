@@ -53,6 +53,14 @@ export interface FriendRoomState {
   invite: InviteJoin | null;
 }
 
+export const INITIAL_FRIEND_ROOM_STATE: FriendRoomState = {
+  status: "idle",
+  roomCode: null,
+  error: null,
+  expiresAt: null,
+  invite: null,
+};
+
 export interface FriendRoomSocket {
   isOpen(): boolean;
   /** Open, or opening: a new connection is not needed. */

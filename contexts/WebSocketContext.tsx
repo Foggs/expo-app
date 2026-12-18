@@ -35,7 +35,9 @@ import {
 } from "@shared/protocol";
 import { releaseHeldRoom } from "@/lib/network/releaseHeldRoom";
 import {
+  INITIAL_FRIEND_ROOM_STATE,
   createFriendRoomSession,
+  type FriendRoomClock,
   type FriendRoomSession,
   type FriendRoomState,
   type FriendRoomStatus,
@@ -204,6 +206,12 @@ const WebSocketContext = createContext<WebSocketContextValue | null>(null);
 
 const PING_INTERVAL = 25_000;
 
+const SYSTEM_CLOCK: FriendRoomClock = {
+  now: () => Date.now(),
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 function getWsUrl(): string {
   if (Platform.OS === "web" && typeof window !== "undefined") {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -234,12 +242,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const pingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null); // TIMER-KEY: playing/queueing (active connection)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // TIMER-KEY: error_recoverable
   const backoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // TIMER-KEY: error_backoff
-  const openSocketRef = useRef<() => void>(() => {});
-  const closeSocketRef = useRef<() => void>(() => {});
   const mountedRef = useRef(true);
   const callbacksRef = useRef<WebSocketCallbacks>({});
   const backgroundedAtRef = useRef<number | null>(null);
   const machineRef = useRef<ReturnType<typeof createMachine<MatchFlowModel, MatchFlowEvent, MatchFlowEffect>> | null>(null);
+  const friendRoomSessionRef = useRef<FriendRoomSession | null>(null);
+  const [friendRoomState, setFriendRoom] = useState<FriendRoomState>(INITIAL_FRIEND_ROOM_STATE);
 
   const sendRaw = useCallback((msg: WsClientMessageInput): boolean => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -248,58 +256,6 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     }
     return false;
   }, []);
-
-  // Friend rooms (hosting, reconnecting, invites) live in a React-free session;
-  // this provider only connects it to the socket, the match flow and the clock.
-  const friendRoomSessionRef = useRef<FriendRoomSession | null>(null);
-  if (!friendRoomSessionRef.current) {
-    friendRoomSessionRef.current = createFriendRoomSession({
-      socket: {
-        isOpen: () => wsRef.current?.readyState === WebSocket.OPEN,
-        isActive: () => wsRef.current !== null || openingSocketRef.current,
-        send: (message) => {
-          try {
-            return sendRaw(message);
-          } catch {
-            return false;
-          }
-        },
-        open: () => {
-          if (mountedRef.current) openSocketRef.current();
-        },
-        close: () => closeSocketRef.current(),
-      },
-      clock: {
-        now: () => Date.now(),
-        setTimeout: (fn, ms) => setTimeout(fn, ms),
-        clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
-      },
-      releaseHeldRoom: ({ roomCode, giveUpAt, onFinished }) => {
-        let url: string;
-        try {
-          url = getWsUrl();
-        } catch {
-          return null;
-        }
-        return releaseHeldRoom({ roomCode, url, getSessionToken, giveUpAt, onFinished });
-      },
-      endMatchFlow: () => {
-        const stateId = machineRef.current?.currentStateId;
-        if (stateId === "queueing" || stateId === "matched") {
-          sendRaw({ type: "leave_queue" });
-        }
-        machineRef.current?.dispatch({ type: "DISCONNECT_REQUESTED" });
-        closeSocketRef.current();
-        setMatchInfo(null);
-        setGameState(null);
-      },
-      onChange: (state) => {
-        if (mountedRef.current) setFriendRoom(state);
-      },
-    });
-  }
-  const friendRoomSession = friendRoomSessionRef.current;
-  const [friendRoomState, setFriendRoom] = useState<FriendRoomState>(() => friendRoomSession.getState());
 
   const clearPingTimer = useCallback(() => {
     if (pingTimerRef.current) {
@@ -321,6 +277,17 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       backoffTimerRef.current = null;
     }
   }, []);
+
+  const closeSocket = useCallback(() => {
+    clearPingTimer();
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.onerror = null;
+      wsRef.current.onmessage = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+  }, [clearPingTimer]);
 
   const handleWsMessage = useCallback((data: string) => {
     let parsed: unknown;
@@ -354,7 +321,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         break;
 
       case "match_found":
-        friendRoomSession.handleMessage(msg);
+        friendRoomSessionRef.current?.handleMessage(msg);
         machine?.dispatch({
           type: "MATCH_FOUND",
           gameId: msg.gameId,
@@ -418,11 +385,11 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       case "room_joined":
       case "room_reopened":
       case "room_resumed":
-        friendRoomSession.handleMessage(msg);
+        friendRoomSessionRef.current?.handleMessage(msg);
         break;
 
       case "room_error":
-        friendRoomSession.handleMessage(msg);
+        friendRoomSessionRef.current?.handleMessage(msg);
         cb.onError?.(msg.message, msg.code ?? "ROOM_ERROR");
         break;
 
@@ -443,7 +410,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         cb.onError?.(msg.message, msg.code);
         break;
     }
-  }, [sendRaw, friendRoomSession]);
+  }, [sendRaw]);
 
   const openSocket = useCallback(async () => {
     if (
@@ -474,7 +441,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
           sendRaw({ type: "ping" });
         }, PING_INTERVAL);
         machineRef.current?.dispatch({ type: "WS_OPENED" });
-        friendRoomSession.socketOpened();
+        friendRoomSessionRef.current?.socketOpened();
       };
 
       ws.onmessage = (event: MessageEvent) => {
@@ -487,13 +454,13 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         clearPingTimer();
         wsRef.current = null;
         if (!mountedRef.current) return;
-        friendRoomSession.socketClosed();
+        friendRoomSessionRef.current?.socketClosed();
         machineRef.current?.dispatch({ type: "WS_CLOSED", code: event.code });
       };
 
       ws.onerror = () => {
         if (!mountedRef.current) return;
-        friendRoomSession.socketErrored();
+        friendRoomSessionRef.current?.socketErrored();
         callbacksRef.current.onError?.(
           "WebSocket connection error",
           "WS_ERROR",
@@ -501,25 +468,59 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       };
     } catch {
       machineRef.current?.dispatch({ type: "WS_CLOSED" });
-      friendRoomSession.socketOpenFailed();
+      friendRoomSessionRef.current?.socketOpenFailed();
     } finally {
       openingSocketRef.current = false;
     }
-  }, [clearPingTimer, sendRaw, handleWsMessage, friendRoomSession]);
+  }, [clearPingTimer, sendRaw, handleWsMessage]);
 
-  const closeSocket = useCallback(() => {
-    clearPingTimer();
-    if (wsRef.current) {
-      wsRef.current.onclose = null;
-      wsRef.current.onerror = null;
-      wsRef.current.onmessage = null;
-      wsRef.current.close();
-      wsRef.current = null;
+  // Friend rooms (hosting, reconnecting, invites) live in a React-free session;
+  // this provider only connects it to the socket, the match flow and the clock.
+  const getFriendRoomSession = useCallback((): FriendRoomSession => {
+    if (!friendRoomSessionRef.current) {
+      friendRoomSessionRef.current = createFriendRoomSession({
+        socket: {
+          isOpen: () => wsRef.current?.readyState === WebSocket.OPEN,
+          isActive: () => wsRef.current !== null || openingSocketRef.current,
+          send: (message) => {
+            try {
+              return sendRaw(message);
+            } catch {
+              return false;
+            }
+          },
+          open: () => {
+            if (mountedRef.current) openSocket();
+          },
+          close: closeSocket,
+        },
+        clock: SYSTEM_CLOCK,
+        releaseHeldRoom: ({ roomCode, giveUpAt, onFinished }) => {
+          let url: string;
+          try {
+            url = getWsUrl();
+          } catch {
+            return null;
+          }
+          return releaseHeldRoom({ roomCode, url, getSessionToken, giveUpAt, onFinished });
+        },
+        endMatchFlow: () => {
+          const stateId = machineRef.current?.currentStateId;
+          if (stateId === "queueing" || stateId === "matched") {
+            sendRaw({ type: "leave_queue" });
+          }
+          machineRef.current?.dispatch({ type: "DISCONNECT_REQUESTED" });
+          closeSocket();
+          setMatchInfo(null);
+          setGameState(null);
+        },
+        onChange: (state) => {
+          if (mountedRef.current) setFriendRoom(state);
+        },
+      });
     }
-  }, [clearPingTimer]);
-
-  openSocketRef.current = openSocket;
-  closeSocketRef.current = closeSocket;
+    return friendRoomSessionRef.current;
+  }, [sendRaw, openSocket, closeSocket]);
   const effectRunner = useCallback(
     (effect: MatchFlowEffect, dispatch: (event: MatchFlowEvent) => void) => {
       switch (effect.type) {
@@ -600,6 +601,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
 
   useEffect(() => {
+    const session = getFriendRoomSession();
     const machine = createMachine<MatchFlowModel, MatchFlowEvent, MatchFlowEffect>(
       "MatchFlow",
       matchFlowStates,
@@ -616,14 +618,14 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         stateId: snapshot.stateId as MatchFlowStateId,
         model: snapshot.model,
       });
-      friendRoomSession.setFlowState(snapshot.stateId);
+      session.setFlowState(snapshot.stateId);
     });
 
     return () => {
       unsubscribe();
       machineRef.current = null;
     };
-  }, [effectRunner, friendRoomSession]);
+  }, [effectRunner, getFriendRoomSession]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -632,14 +634,14 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       clearPingTimer();
       clearReconnectTimer();
       clearBackoffTimer();
-      friendRoomSession.dispose();
+      friendRoomSessionRef.current?.dispose();
       if (wsRef.current) {
         wsRef.current.onclose = null;
         wsRef.current.close();
         wsRef.current = null;
       }
     };
-  }, [clearPingTimer, clearReconnectTimer, clearBackoffTimer, friendRoomSession]);
+  }, [clearPingTimer, clearReconnectTimer, clearBackoffTimer]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener("change", (nextState) => {
@@ -649,12 +651,12 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         if (backgroundedAtRef.current !== null && machineRef.current?.currentStateId === "playing") {
           sendRaw({ type: "request_game_state" });
         }
-        friendRoomSession.appForegrounded();
+        friendRoomSessionRef.current?.appForegrounded();
         backgroundedAtRef.current = null;
       }
     });
     return () => subscription.remove();
-  }, [sendRaw, friendRoomSession]);
+  }, [sendRaw]);
 
   const connectionStatus = flowStateToConnectionStatus(flowSnapshot.stateId);
   const matchStatus = flowStateToMatchStatus(flowSnapshot.stateId);
@@ -667,29 +669,33 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const leaveEverything = useCallback(() => {
-    friendRoomSession.leave();
-  }, [friendRoomSession]);
+    getFriendRoomSession().leave();
+  }, [getFriendRoomSession]);
 
   const joinQueue = useCallback(() => {
-    if (friendRoomSession.refuseWhilePlaying()) return;
-    friendRoomSession.leave();
+    const session = getFriendRoomSession();
+    if (session.refuseWhilePlaying()) return;
+    session.leave();
     machineRef.current?.dispatch({ type: "FIND_MATCH_CLICKED" });
-  }, [friendRoomSession]);
+  }, [getFriendRoomSession]);
 
   const leaveQueue = useCallback(() => {
     machineRef.current?.dispatch({ type: "CANCEL_SEARCH" });
   }, []);
 
-  const createFriendRoom = useCallback(() => friendRoomSession.create(), [friendRoomSession]);
-  const joinFriendRoom = useCallback((roomInput: string) => friendRoomSession.join(roomInput), [friendRoomSession]);
+  const createFriendRoom = useCallback(() => getFriendRoomSession().create(), [getFriendRoomSession]);
+  const joinFriendRoom = useCallback((roomInput: string) => getFriendRoomSession().join(roomInput), [getFriendRoomSession]);
   const joinInviteRoom = useCallback(
-    (roomCode: string, friendName: string) => friendRoomSession.joinInvite(roomCode, friendName),
-    [friendRoomSession],
+    (roomCode: string, friendName: string) => getFriendRoomSession().joinInvite(roomCode, friendName),
+    [getFriendRoomSession],
   );
-  const cancelInviteJoin = useCallback(() => friendRoomSession.cancelInviteJoin(), [friendRoomSession]);
-  const finishInviteJoin = useCallback(() => friendRoomSession.finishInviteJoin(), [friendRoomSession]);
-  const isJoiningInvite = useCallback(() => friendRoomSession.getState().invite !== null, [friendRoomSession]);
-  const clearFriendRoomError = useCallback(() => friendRoomSession.clearError(), [friendRoomSession]);
+  const cancelInviteJoin = useCallback(() => getFriendRoomSession().cancelInviteJoin(), [getFriendRoomSession]);
+  const finishInviteJoin = useCallback(() => getFriendRoomSession().finishInviteJoin(), [getFriendRoomSession]);
+  const isJoiningInvite = useCallback(
+    () => friendRoomSessionRef.current !== null && friendRoomSessionRef.current.getState().invite !== null,
+    [],
+  );
+  const clearFriendRoomError = useCallback(() => getFriendRoomSession().clearError(), [getFriendRoomSession]);
 
   // When the device identity is replaced (the Game Center player signed out
   // or changed), stop waiting for a match under the old identity. A game
@@ -701,8 +707,8 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     seenTokenGenerationRef.current = tokenGeneration;
     const waitingForMatch =
       flowSnapshot.stateId === "queueing" || friendRoomState.status !== "idle";
-    if (waitingForMatch) friendRoomSession.leave();
-  }, [tokenGeneration, flowSnapshot.stateId, friendRoomState.status, friendRoomSession]);
+    if (waitingForMatch) getFriendRoomSession().leave();
+  }, [tokenGeneration, flowSnapshot.stateId, friendRoomState.status, getFriendRoomSession]);
   const requestGameState = useCallback((): boolean => {
     return sendRaw({ type: "request_game_state" });
   }, [sendRaw]);
