@@ -1,3 +1,4 @@
+import type { GameStatus } from "@shared/protocol";
 import type { FlowError } from "../errors";
 
 export type MatchType = "queue" | "friend";
@@ -48,7 +49,7 @@ export type MatchFlowEvent =
       currentRound: number;
       currentPlayer: "player1" | "player2";
       totalRounds: number;
-      status: string;
+      status: GameStatus;
     }
   | { type: "GAME_COMPLETE_RECEIVED"; gameId: string }
   | { type: "OPPONENT_DISCONNECTED_RECEIVED" }

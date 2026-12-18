@@ -16,11 +16,14 @@ import {
   buildFriendList,
   friendsReducer,
   INITIAL_FRIENDS_STATE,
-  socialServerMessageSchema,
   type FriendListEntry,
   type FriendsState,
-  type FriendVisibility,
 } from "@/lib/social/friendsState";
+import {
+  friendsServerMessageSchema,
+  type FriendVisibility,
+  type WsClientMessageInput,
+} from "@shared/protocol";
 import { resolveFriendsAvailability, type FriendsAvailability } from "@/lib/social/friendsAvailability";
 import {
   getGameCenterFriendsAccess,
@@ -128,7 +131,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
   );
   friendIdsRef.current = friendIds;
 
-  const send = useCallback((message: Record<string, unknown>): boolean => {
+  const send = useCallback((message: WsClientMessageInput): boolean => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try {
@@ -181,7 +184,7 @@ export function SocialProvider({ children }: { children: React.ReactNode }) {
         } catch {
           return;
         }
-        const result = socialServerMessageSchema.safeParse(parsed);
+        const result = friendsServerMessageSchema.safeParse(parsed);
         if (result.success) dispatch({ type: "server", message: result.data, now: Date.now() });
       };
       ws.onclose = () => {

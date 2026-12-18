@@ -10,14 +10,13 @@ import {
   playerAccounts,
   playerDeviceLinks,
   gameCenterProofUses,
-  friendVisibilitySchema,
   type User,
   type InsertUser,
   type Game,
   type Turn,
   type GalleryDrawing,
-  type FriendVisibility,
 } from "@shared/schema";
+import { friendVisibilitySchema, type FriendVisibility } from "@shared/protocol";
 import { filterDisplayName } from "@shared/contentFilter";
 
 export type PlayerIdentity = {

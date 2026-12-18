@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { wsServerMessageSchema } from "../serverMessages";
+import {
+  friendsServerMessageSchema,
+  gameServerMessageSchema as wsServerMessageSchema,
+} from "../protocol";
 
 const PLAYER_ID = "c".repeat(64);
 
-describe("server message validation in the app", () => {
+describe("game socket messages the app accepts", () => {
   it("accepts a match and strips keys the app does not use", () => {
     const result = wsServerMessageSchema.safeParse({
       type: "match_found",
@@ -76,16 +79,42 @@ describe("server message validation in the app", () => {
     expect(wsServerMessageSchema.safeParse({ type: "room_released" }).success).toBe(false);
   });
 
-  it("accepts errors and flow errors with optional fields", () => {
+  it("accepts errors with an optional code", () => {
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "Rate limited, slow down", code: "RATE_LIMITED" }).success).toBe(true);
     expect(wsServerMessageSchema.safeParse({ type: "error", message: "x" }).success).toBe(true);
-    expect(wsServerMessageSchema.safeParse({ type: "flow_error", code: "X", message: "y", retryable: true }).success).toBe(true);
-    expect(wsServerMessageSchema.safeParse({ type: "flow_error", code: "X", message: "y", fatal: "yes" }).success).toBe(false);
+  });
+
+  it("ignores flow_error, which the server never sends", () => {
+    expect(wsServerMessageSchema.safeParse({ type: "flow_error", code: "X", message: "y" }).success).toBe(false);
+  });
+
+  it("only accepts game statuses the server stores", () => {
+    const state = { type: "game_state", gameId: "g1", currentRound: 1, currentPlayer: "player1", totalRounds: 5 };
+    for (const status of ["waiting", "active", "completed", "abandoned"]) {
+      expect(wsServerMessageSchema.safeParse({ ...state, status }).success).toBe(true);
+    }
+    expect(wsServerMessageSchema.safeParse({ ...state, status: "paused" }).success).toBe(false);
   });
 
   it("ignores unknown or non-object messages", () => {
     expect(wsServerMessageSchema.safeParse({ type: "surprise" }).success).toBe(false);
     expect(wsServerMessageSchema.safeParse(null).success).toBe(false);
     expect(wsServerMessageSchema.safeParse([]).success).toBe(false);
+  });
+});
+
+describe("friends socket messages the app accepts", () => {
+  it("keeps friend messages off the game socket and game messages off the friends socket", () => {
+    expect(wsServerMessageSchema.safeParse({ type: "friend_removed", playerId: "T:_a" }).success).toBe(false);
+    expect(friendsServerMessageSchema.safeParse({ type: "queue_left" }).success).toBe(false);
+  });
+
+  it("still shows error messages with codes from a newer server", () => {
+    const friendsError = friendsServerMessageSchema.safeParse({ type: "friends_error", code: "NEW_CODE", message: "Try later." });
+    expect(friendsError.data).toEqual({ type: "friends_error", code: "FAILED", message: "Try later." });
+    const inviteError = friendsServerMessageSchema.safeParse({ type: "invite_error", code: "NEW_CODE", message: "Try later." });
+    expect(inviteError.data).toEqual({ type: "invite_error", code: "FRIEND_UNAVAILABLE", message: "Try later." });
+    const busy = friendsServerMessageSchema.safeParse({ type: "invite_error", code: "FRIEND_BUSY", message: "Busy." });
+    expect(busy.data).toMatchObject({ code: "FRIEND_BUSY" });
   });
 });

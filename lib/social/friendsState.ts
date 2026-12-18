@@ -1,43 +1,15 @@
-import { z } from "zod";
-
-/** "busy" is a friend with Do Not Disturb on. */
-export type FriendPresenceStatus = "online" | "in_game" | "busy" | "offline";
-export type InviteClosedReason = "declined" | "expired" | "cancelled" | "unavailable" | "answered_elsewhere" | "busy";
-
-const presenceSchema = z.enum(["online", "in_game", "busy", "offline"]);
-export const friendVisibilitySchema = z.enum(["visible", "appear_offline", "do_not_disturb"]);
-/** How this player appears to their friends. */
-export type FriendVisibility = z.infer<typeof friendVisibilitySchema>;
-
-/** Messages the server sends on the friends connection. Anything else is ignored. */
-export const socialServerMessageSchema = z.discriminatedUnion("type", [
-  z.object({
-    type: z.literal("friends_status"),
-    friends: z.array(z.object({ playerId: z.string(), status: presenceSchema })),
-  }),
-  z.object({ type: z.literal("friend_presence"), playerId: z.string(), status: presenceSchema }),
-  z.object({ type: z.literal("friend_removed"), playerId: z.string() }),
-  z.object({ type: z.literal("friends_error"), code: z.string(), message: z.string() }),
-  z.object({ type: z.literal("invite_sent"), inviteId: z.string(), playerId: z.string(), expiresInMs: z.number() }),
-  z.object({ type: z.literal("invite_received"), inviteId: z.string(), playerId: z.string(), expiresInMs: z.number() }),
-  z.object({ type: z.literal("invite_accepted"), inviteId: z.string(), roomCode: z.string() }),
-  z.object({
-    type: z.literal("invite_closed"),
-    inviteId: z.string(),
-    reason: z.enum(["declined", "expired", "cancelled", "unavailable", "answered_elsewhere", "busy"]),
-  }),
-  z.object({ type: z.literal("invite_error"), code: z.string(), message: z.string() }),
-  z.object({ type: z.literal("visibility_status"), visibility: friendVisibilitySchema }),
-  z.object({ type: z.literal("rematch_friend"), opponentPlayerId: z.string(), playerId: z.string().nullable() }),
-]);
-
-export type SocialServerMessage = z.infer<typeof socialServerMessageSchema>;
+import type {
+  FriendInviteClosedReason,
+  FriendPresenceStatus,
+  FriendsServerMessage,
+  FriendVisibility,
+} from "@shared/protocol";
 
 export type Invite = { inviteId: string; playerId: string; expiresAt: number };
 
 /** A short message about an invite or the friend list, shown to the player. */
 export type FriendsNotice =
-  | { kind: "invite_closed"; role: "sender" | "receiver"; playerId: string; reason: InviteClosedReason }
+  | { kind: "invite_closed"; role: "sender" | "receiver"; playerId: string; reason: FriendInviteClosedReason }
   | { kind: "error"; message: string };
 
 export type FriendsState = {
@@ -81,7 +53,7 @@ export const INITIAL_FRIENDS_STATE: FriendsState = {
 };
 
 export type FriendsAction =
-  | { type: "server"; message: SocialServerMessage; now: number }
+  | { type: "server"; message: FriendsServerMessage; now: number }
   | { type: "invite_requested"; playerId: string }
   | { type: "visibility_requested"; visibility: FriendVisibility }
   | { type: "accepted_room_consumed" }
@@ -125,7 +97,7 @@ export function friendsReducer(state: FriendsState, action: FriendsAction): Frie
   }
 }
 
-function applyServerMessage(state: FriendsState, message: SocialServerMessage, now: number): FriendsState {
+function applyServerMessage(state: FriendsState, message: FriendsServerMessage, now: number): FriendsState {
   switch (message.type) {
     case "friends_status":
       return {

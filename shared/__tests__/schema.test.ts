@@ -6,8 +6,8 @@ import {
   insertUserSchema,
   reviewReportSchema,
   submitTurnSchema,
-  wsClientMessageSchema,
 } from "../schema";
+import { wsClientMessageSchema } from "../protocol";
 
 // These pin the request and WebSocket limits the server relies on, so a
 // validation-library upgrade cannot silently loosen or tighten them.

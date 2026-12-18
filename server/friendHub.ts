@@ -5,7 +5,7 @@ import type {
   FriendPresenceStatus,
   FriendVisibility,
   WsServerMessage,
-} from "@shared/schema";
+} from "@shared/protocol";
 import type { FriendAccount, IStorage } from "./storage";
 
 /**

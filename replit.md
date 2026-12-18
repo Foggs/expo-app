@@ -45,7 +45,8 @@ Preferred communication style: Simple, everyday language.
 - **Game Rooms**: Server-authoritative state, turn validation, opponent disconnect detection.
 - **Live Drawing Sync**: Real-time stroke broadcasting with throttling and guaranteed stroke delivery.
 - **Friends & Invites**: `server/friendHub.ts` keeps each session's Game Center friend IDs in memory, pushes mutual-only presence (online / in a game / Do Not Disturb / offline), applies each account's saved visibility (Visible, Appear Offline, Do Not Disturb; stored on `player_accounts`, enforced on the server), hides blocked pairs, and runs direct invites (30 s expiry, rate limits). Accepting reserves a private friend room for the two accounts. The app uses a separate foreground-only socket (`contexts/SocialContext.tsx`), a Friends screen (`app/friend-list.tsx`) and a global invite banner. See `docs/game-center.md`.
-- **Client Connection**: Shared WebSocket via `WebSocketContext` with client-side Zod validation (`lib/network/serverMessages.ts`), send guards, and reconnection logic.
+- **Protocol**: Every socket message (both directions, game and friends sockets) is defined once as Zod schemas in `shared/protocol.ts`, with types derived from them. It has no database imports because the app bundles it.
+- **Client Connection**: Shared WebSocket via `WebSocketContext` with client-side Zod validation, send guards, and reconnection logic.
 
 ### Game Features
 - **Drawing Canvas**: `react-native-svg` with PanResponder for input, 12 colors, 5 brush sizes, eraser, undo, clear. Drawings accumulate across rounds, with previous rounds forming a non-editable background layer.

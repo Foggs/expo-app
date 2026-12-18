@@ -15,7 +15,8 @@ import { useSocial } from "@/contexts/SocialContext";
 import { useScreenPadding } from "@/hooks/useScreenPadding";
 import { useThemeColors, type ThemeColors } from "@/hooks/useThemeColors";
 import { impactLight } from "@/lib/platformFeedback";
-import type { FriendListEntry, FriendPresenceStatus, FriendVisibility } from "@/lib/social/friendsState";
+import type { FriendListEntry } from "@/lib/social/friendsState";
+import type { FriendPresenceStatus, FriendVisibility } from "@shared/protocol";
 
 const STATUS_LABEL: Record<FriendPresenceStatus, string> = {
   online: "Online",

@@ -1,7 +1,12 @@
 import { WebSocketServer, WebSocket } from "ws";
 import type { Server } from "http";
 import type { IncomingMessage } from "http";
-import { wsClientMessageSchema, type WsServerMessage, type WsClientMessage } from "@shared/schema";
+import {
+  wsClientMessageSchema,
+  type GameStatus,
+  type WsServerMessage,
+  type WsClientMessage,
+} from "@shared/protocol";
 import {
   ROOM_CODE_ALPHABET,
   ROOM_CODE_LENGTH,
@@ -79,7 +84,7 @@ interface GameRoom {
   currentRound: number;
   currentPlayer: "player1" | "player2";
   totalRounds: number;
-  status: string;
+  status: GameStatus;
   completedAt: number | null;
   /**
    * True while the match is still being saved, before either player has been

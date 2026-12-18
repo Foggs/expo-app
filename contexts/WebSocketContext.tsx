@@ -35,7 +35,11 @@ import {
   INITIAL_MATCH_FLOW_MODEL,
 } from "@/lib/state/matchFlow";
 import { resolveNativeWsUrl } from "@/lib/network/endpoints";
-import { wsServerMessageSchema } from "@/lib/network/serverMessages";
+import {
+  gameServerMessageSchema,
+  type GameServerMessage,
+  type WsClientMessageInput,
+} from "@shared/protocol";
 import { releaseHeldRoom, roomCodeToReleaseOnLeave } from "@/lib/network/releaseHeldRoom";
 import { getSessionToken } from "@/lib/sessionToken";
 import { usePlayerIdentity } from "@/contexts/PlayerIdentityContext";
@@ -66,28 +70,13 @@ export type FriendRoomStatus =
   | "waiting_for_friend"
   | "reconnecting";
 
-export interface MatchInfo {
-  gameId: string;
-  playerRole: "player1" | "player2";
-  opponentName: string;
-  opponentPlayerId: string;
-  matchType: MatchType;
-}
+type ServerMessage<T extends GameServerMessage["type"]> = Extract<GameServerMessage, { type: T }>;
 
-export interface GameStateFromServer {
-  gameId: string;
-  currentRound: number;
-  currentPlayer: "player1" | "player2";
-  totalRounds: number;
-  status: "active" | "completed" | "abandoned" | "waiting";
-}
+export type MatchInfo = Omit<ServerMessage<"match_found">, "type">;
 
-export interface StrokeData {
-  id: string;
-  path: string;
-  color: string;
-  strokeWidth: number;
-}
+export type GameStateFromServer = Omit<ServerMessage<"game_state">, "type">;
+
+export type StrokeData = ServerMessage<"opponent_stroke">["stroke"];
 
 export interface WebSocketCallbacks {
   onMatchFound?: (info: MatchInfo) => void;
@@ -252,7 +241,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   const pingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null); // TIMER-KEY: playing/queueing (active connection)
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // TIMER-KEY: error_recoverable
   const backoffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null); // TIMER-KEY: error_backoff
-  const pendingRoomActionRef = useRef<Record<string, unknown> | null>(null);
+  const pendingRoomActionRef = useRef<WsClientMessageInput | null>(null);
   const activeMatchTypeRef = useRef<MatchType | null>(null);
   const friendRoomCodeRef = useRef<string | null>(null);
   /** The code this player created and is waiting in, so a dropped connection can resume it. */
@@ -347,7 +336,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
     }, delay);
   }, [attemptHostResume, giveUpHostResume]);
 
-  const sendRaw = useCallback((msg: Record<string, unknown>): boolean => {
+  const sendRaw = useCallback((msg: WsClientMessageInput): boolean => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify(msg));
       return true;
@@ -364,7 +353,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       return;
     }
 
-    const result = wsServerMessageSchema.safeParse(parsed);
+    const result = gameServerMessageSchema.safeParse(parsed);
     if (!result.success) {
       if (__DEV__) console.warn("[WS] Unknown message schema:", result.error.message);
       return;
@@ -502,16 +491,6 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
         setFriendRoomError(msg.message);
         cb.onError?.(msg.message, msg.code ?? "ROOM_ERROR");
         break;
-
-      case "flow_error": {
-        const flowError = toFlowError(
-          { message: msg.message, code: msg.code },
-          "server",
-          machine?.model.stateVersion ?? 0,
-        );
-        machine?.dispatch({ type: "ERROR_RAISED", error: flowError });
-        break;
-      }
 
       case "error":
         if (msg.code === "MATCHMAKING_TIMEOUT") {
@@ -914,10 +893,10 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
 
       const nextStatus: FriendRoomStatus =
         target === "friend_create" ? "creating" : "joining";
-      const action: Record<string, unknown> =
+      const action: WsClientMessageInput =
         target === "friend_create"
           ? { type: "create_room" }
-          : { type: "join_room", roomCode };
+          : { type: "join_room", roomCode: roomCode ?? "" };
 
       setFriendRoomStatus(nextStatus);
       setFriendRoomCode(target === "friend_join" ? roomCode ?? null : null);

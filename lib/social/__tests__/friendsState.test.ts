@@ -4,16 +4,15 @@ import {
   describeNotice,
   friendsReducer,
   INITIAL_FRIENDS_STATE,
-  socialServerMessageSchema,
   type FriendsState,
-  type SocialServerMessage,
 } from "@/lib/social/friendsState";
+import { friendsServerMessageSchema, type FriendsServerMessage } from "@shared/protocol";
 
 const NOW = 1_000_000;
 const ALICE = "T:_alice";
 const BOB = "T:_bob";
 
-function apply(state: FriendsState, ...messages: SocialServerMessage[]): FriendsState {
+function apply(state: FriendsState, ...messages: FriendsServerMessage[]): FriendsState {
   return messages.reduce((current, message) => friendsReducer(current, { type: "server", message, now: NOW }), state);
 }
 
@@ -188,10 +187,10 @@ describe("friends state", () => {
   });
 
   it("ignores messages that do not match the schema", () => {
-    expect(socialServerMessageSchema.safeParse({ type: "visibility_status", visibility: "hidden" }).success).toBe(false);
-    expect(socialServerMessageSchema.safeParse({ type: "friend_presence", playerId: ALICE, status: "busy" }).success).toBe(true);
-    expect(socialServerMessageSchema.safeParse({ type: "friend_presence", playerId: ALICE, status: "away" }).success).toBe(false);
-    expect(socialServerMessageSchema.safeParse({ type: "match_found" }).success).toBe(false);
+    expect(friendsServerMessageSchema.safeParse({ type: "visibility_status", visibility: "hidden" }).success).toBe(false);
+    expect(friendsServerMessageSchema.safeParse({ type: "friend_presence", playerId: ALICE, status: "busy" }).success).toBe(true);
+    expect(friendsServerMessageSchema.safeParse({ type: "friend_presence", playerId: ALICE, status: "away" }).success).toBe(false);
+    expect(friendsServerMessageSchema.safeParse({ type: "match_found" }).success).toBe(false);
   });
 
   it("lists only friends the server knows, online first, with names from the device", () => {
