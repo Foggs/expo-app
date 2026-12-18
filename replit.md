@@ -41,6 +41,7 @@ Preferred communication style: Simple, everyday language.
 ### WebSocket Architecture
 - **Server**: `ws` library on Express HTTP server (port 5000, path `/ws`).
 - **Security**: Origin validation, Zod message validation, rate limiting, heartbeat, max message size, SVG path sanitization, color hex validation.
+- **Match Hub**: `server/matchHub.ts` owns the matchmaking queue, friend rooms and active games (with their per-room and per-game locks) as one instance created by `setupWebSocket`; storage, clock and sending are injected. `server/websocket.ts` only handles the socket (origin, size and rate limits, heartbeat, authentication) and routes messages to the match hub and friend hub. Closing the server disposes both hubs. Fast race tests: `server/__tests__/match-hub.test.ts`.
 - **Matchmaking**: Queue-based with automatic pairing and timeout protection.
 - **Game Rooms**: Server-authoritative state, turn validation, opponent disconnect detection.
 - **Live Drawing Sync**: Real-time stroke broadcasting with throttling and guaranteed stroke delivery.
