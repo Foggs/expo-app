@@ -42,3 +42,6 @@ yarn-error.*
 .vercel
 
 .env
+
+# Generated reports and other local outputs
+/generated-artifacts/

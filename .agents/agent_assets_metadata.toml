@@ -70,3 +70,17 @@ mtime_ms = 1794350519186
 storage_uri = "gcs://replit-rams-assets-spock/rams/assets/repl:2bcd43f9-bde0-49b4-a9a9-3f65fcbaf604/96023282-0693-4abe-9abe-396106b4e747/eba51ac8-1814-40ba-96ba-b4d3e1371b39"
 storage_version_token = "1794350540307625"
 content_type = "text/markdown"
+
+[[outputs]]
+id = "OZV2w1g89CieitN7Sp0aJ"
+uri = "file://generated-artifacts/architecture-review-20261218.html"
+type = "html"
+title = "SketchDuel architecture review"
+description = "Four ranked opportunities to make the codebase easier to change and test, with before/after diagrams."
+logical_id = "c5dcc165-2727-4664-a9f7-bbf0ecc574e3"
+content_hash = "sha256:8b3f3ee9a301043126649c8c91bdd018221c5bb6b62db913b9ef8dd9827d2af9"
+size = 14116
+mtime_ms = 1797627384672
+storage_uri = "gcs://replit-rams-assets-spock/rams/assets/repl:2bcd43f9-bde0-49b4-a9a9-3f65fcbaf604/c5dcc165-2727-4664-a9f7-bbf0ecc574e3/b4b70f18-c519-452f-a860-702568509aa6"
+storage_version_token = "1797627389375284"
+content_type = "text/html"
