@@ -16,6 +16,8 @@ export const MODERATION_ALERT_MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [500, 1_500] as const;
 const DELIVERY_TIMEOUT_MS = 5_000;
 const SCAN_ERROR_LOG_INTERVAL_MS = 60_000;
+/** How often due alerts are looked for while the server runs. */
+const RESUME_INTERVAL_MS = 5_000;
 
 // ---------------------------------------------------------------------------
 // Signed webhook sender
@@ -247,10 +249,23 @@ export function createModerationAlerts(deps: {
     return deliver(reportId);
   }
 
+  /**
+   * Sends due alerts now and then every few seconds, until the returned
+   * function is called (on shutdown, before the database pool closes).
+   */
+  function startResuming(intervalMs: number = RESUME_INTERVAL_MS): () => void {
+    void resumePending();
+    const timer = setInterval(() => {
+      void resumePending();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }
+
   return {
     /** Sends a new report's alert; call without waiting. */
     deliver,
     resumePending,
+    startResuming,
     retryFailed,
     status: () => sender.status(),
     sendTest: () => sender.sendTest(),

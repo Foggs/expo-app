@@ -206,6 +206,28 @@ describe("moderation alert delivery", () => {
     expect(await alerts.retryFailed("missing")).toBe("not_found");
     expect(sendReportAlert).toHaveBeenCalledOnce();
   });
+
+  it("looks for due alerts on a timer until stopped, as on shutdown", async () => {
+    vi.useFakeTimers();
+    try {
+      const scans = vi.fn(async () => []);
+      const alerts = createModerationAlerts({
+        storage: { ...memoryAlertStorage({ now: 0 }).storage, getDueModerationReportAlertDeliveries: scans },
+        sender: fakeSender().sender,
+      });
+      const stop = alerts.startResuming(1_000);
+      expect(scans).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(scans).toHaveBeenCalledTimes(4);
+
+      stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(scans).toHaveBeenCalledTimes(4);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("moderation alert retry route", () => {
@@ -219,6 +241,7 @@ describe("moderation alert retry route", () => {
     const alerts = {
       deliver: (id: string) => current.alerts.deliver(id),
       resumePending: () => current.alerts.resumePending(),
+      startResuming: (intervalMs?: number) => current.alerts.startResuming(intervalMs),
       retryFailed: (id: string) => current.alerts.retryFailed(id),
       status: () => current.alerts.status(),
       sendTest: () => current.alerts.sendTest(),

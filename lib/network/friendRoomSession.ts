@@ -311,7 +311,21 @@ export function createFriendRoomSession(deps: FriendRoomSessionDeps) {
     return true;
   }
 
-  function startRoomAction(action: WsClientMessageInput, nextStatus: FriendRoomStatus, code: string | null): boolean {
+  /** Stops an invite join's "Starting match" without leaving any room. */
+  function dropInvite(): void {
+    inviteTimer = clearTimer(inviteTimer);
+    invite = null;
+  }
+
+  function startRoomAction(
+    action: WsClientMessageInput,
+    nextStatus: FriendRoomStatus,
+    code: string | null,
+    keepInvite = false,
+  ): boolean {
+    // Starting any other room ends an invite join, so "Starting match" never
+    // waits on a room this player has moved away from.
+    if (!keepInvite) dropInvite();
     leaveNow(false);
     status = nextStatus;
     roomCode = code;
@@ -328,7 +342,7 @@ export function createFriendRoomSession(deps: FriendRoomSessionDeps) {
     return true;
   }
 
-  function join(input: string): boolean {
+  function join(input: string, keepInvite = false): boolean {
     const code = normalizeRoomCode(input);
     if (!isValidRoomCode(code)) {
       setError(INVALID_CODE_MESSAGE);
@@ -338,7 +352,7 @@ export function createFriendRoomSession(deps: FriendRoomSessionDeps) {
       setError(FINISH_GAME_FIRST_MESSAGE);
       return false;
     }
-    return startRoomAction({ type: "join_room", roomCode: code }, "joining", code);
+    return startRoomAction({ type: "join_room", roomCode: code }, "joining", code, keepInvite);
   }
 
   // ---------------------------------------------------------------------------
@@ -433,7 +447,11 @@ export function createFriendRoomSession(deps: FriendRoomSessionDeps) {
           error = null;
           break;
         case "room_error": {
-          const wasSharing = status === "waiting_for_friend" || status === "reconnecting";
+          // Only the player who created the code is sharing it; a friend
+          // waiting in someone else's room has no code of their own to renew.
+          const wasSharing =
+            (status === "waiting_for_friend" || status === "reconnecting") &&
+            (hostedRoomCode !== null || resume !== null);
           pendingAction = null;
           hostedRoomCode = null;
           clearResume();
@@ -472,30 +490,33 @@ export function createFriendRoomSession(deps: FriendRoomSessionDeps) {
           inviteTimer = null;
           batch(() => {});
         }, INVITE_MATCH_TIMEOUT_MS);
-        join(code);
+        join(code, true);
       });
     },
 
     /** The player closed "Starting match", whether it was still going or had failed. */
     cancelInviteJoin(): void {
       batch(() => {
-        inviteTimer = clearTimer(inviteTimer);
-        invite = null;
+        dropInvite();
         leaveNow(true);
       });
     },
 
     /** The invited match opened. */
     finishInviteJoin(): void {
-      batch(() => {
-        inviteTimer = clearTimer(inviteTimer);
-        invite = null;
-      });
+      batch(dropInvite);
     },
 
-    /** Leaves any room or match, letting go of a code this player was holding. */
+    /**
+     * Leaves any room or match, letting go of a code this player was holding.
+     * Also ends an invite join, so "Starting match" does not wait on a room
+     * this player already left.
+     */
     leave(options: { clearError?: boolean } = {}): void {
-      batch(() => leaveNow(options.clearError ?? true));
+      batch(() => {
+        dropInvite();
+        leaveNow(options.clearError ?? true);
+      });
     },
 
     refuseWhilePlaying,

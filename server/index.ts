@@ -1,5 +1,4 @@
 import express from "express";
-import { setInterval } from "node:timers";
 import type { Request, Response, NextFunction } from "express";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -293,10 +292,7 @@ function setupSecurity(app: express.Application) {
 
   const moderationAlerts = createDefaultModerationAlerts();
   const server = await registerRoutes(app, { moderationAlerts });
-  void moderationAlerts.resumePending();
-  const moderationAlertResumeTimer = setInterval(() => {
-    void moderationAlerts.resumePending();
-  }, 5_000);
+  const stopResumingModerationAlerts = moderationAlerts.startResuming();
 
   const wss = setupWebSocket(server);
 
@@ -315,6 +311,9 @@ function setupSecurity(app: express.Application) {
 
   function gracefulShutdown(signal: string) {
     log(`[shutdown] ${signal} received — closing server`);
+    // Stop resuming alerts first, so no tick queries the closing pool or
+    // sends a webhook mid-shutdown.
+    stopResumingModerationAlerts();
     server.close(() => {
       wss.close(() => {
         pool.end().then(() => {

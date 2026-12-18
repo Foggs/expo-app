@@ -176,6 +176,12 @@ interface WebSocketContextValue {
   cancelInviteJoin: () => void;
   /** The invited match opened. */
   finishInviteJoin: () => void;
+  /**
+   * True from the moment an invite join starts until it is finished or
+   * cancelled. Read straight from the session, so it is already true in a
+   * match callback that fires before the next render.
+   */
+  isJoiningInvite: () => boolean;
   leaveFriendRoom: () => void;
   clearFriendRoomError: () => void;
   requestGameState: () => boolean;
@@ -682,6 +688,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
   );
   const cancelInviteJoin = useCallback(() => friendRoomSession.cancelInviteJoin(), [friendRoomSession]);
   const finishInviteJoin = useCallback(() => friendRoomSession.finishInviteJoin(), [friendRoomSession]);
+  const isJoiningInvite = useCallback(() => friendRoomSession.getState().invite !== null, [friendRoomSession]);
   const clearFriendRoomError = useCallback(() => friendRoomSession.clearError(), [friendRoomSession]);
 
   // When the device identity is replaced (the Game Center player signed out
@@ -779,6 +786,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       joinInviteRoom,
       cancelInviteJoin,
       finishInviteJoin,
+      isJoiningInvite,
       leaveFriendRoom: leaveEverything,
       clearFriendRoomError,
       requestGameState,
@@ -808,6 +816,7 @@ export function WebSocketProvider({ children }: { children: ReactNode }) {
       joinInviteRoom,
       cancelInviteJoin,
       finishInviteJoin,
+      isJoiningInvite,
       clearFriendRoomError,
       requestGameState,
       submitTurn,

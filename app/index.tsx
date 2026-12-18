@@ -72,16 +72,11 @@ export default function HomeScreen() {
     joinInviteRoom,
     cancelInviteJoin,
     finishInviteJoin,
+    isJoiningInvite,
     leaveFriendRoom,
     clearFriendRoomError,
     requestGameState,
   } = useGameWebSocket();
-  /** Read when a match opens, from a callback registered earlier. */
-  const inviteJoinActiveRef = useRef(false);
-  useEffect(() => {
-    inviteJoinActiveRef.current = inviteJoin !== null;
-  }, [inviteJoin]);
-
   const isSearching = matchStatus === "queueing" || matchStatus === "matched";
   const { randomShineStyle, friendsShineStyle, canAnimate } = useHomeShine(isFocused);
   const isFriendFlowActive = friendRoomStatus !== "idle";
@@ -93,8 +88,7 @@ export default function HomeScreen() {
       navigatedRef.current = true;
       // A match not started from an invite forgets the last invite friend; its
       // results screen asks the server whether the new opponent is a friend.
-      if (!inviteJoinActiveRef.current) clearRematchFriend();
-      inviteJoinActiveRef.current = false;
+      if (!isJoiningInvite()) clearRematchFriend();
       finishInviteJoin();
       setIsFriendsModalOpen(false);
       setFriendRoomInput("");
@@ -112,7 +106,7 @@ export default function HomeScreen() {
         },
       });
     },
-    [requestGameState, clearRematchFriend, finishInviteJoin],
+    [requestGameState, clearRematchFriend, finishInviteJoin, isJoiningInvite],
   );
 
   // Registered whenever home is in front; the game screen registers its own

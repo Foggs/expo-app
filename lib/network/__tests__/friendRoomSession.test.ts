@@ -180,6 +180,24 @@ describe("hosting a code", () => {
     joiner.connected();
     joiner.session.handleMessage({ type: "room_error", code: "ROOM_EXPIRED", message: "Room has expired." });
     expect(joiner.state().error?.codeExpired).toBe(false);
+
+    // Nor is it once the friend is in the room waiting for the host.
+    const waitingGuest = setup();
+    waitingGuest.session.join("DUEL42");
+    waitingGuest.connected();
+    waitingGuest.session.handleMessage({ type: "room_joined", roomCode: "DUEL42" });
+    expect(waitingGuest.state().status).toBe("waiting_for_friend");
+    waitingGuest.session.handleMessage({ type: "room_error", code: "ROOM_EXPIRED", message: "Room has expired." });
+    expect(waitingGuest.state().error).toEqual({ message: "Room has expired.", code: "ROOM_EXPIRED", codeExpired: false });
+  });
+
+  it("still offers a fresh code when the host's code expires while reconnecting", () => {
+    const { session, dropped, advance, connected, state } = hosting();
+    dropped();
+    advance(500);
+    connected();
+    session.handleMessage({ type: "room_error", code: "ROOM_EXPIRED", message: ROOM_EXPIRED_WAITING_MESSAGE });
+    expect(state().error?.codeExpired).toBe(true);
   });
 
   it("keeps waiting with the same code when the friend leaves", () => {
@@ -333,6 +351,25 @@ describe("joining the room an accepted invite reserved", () => {
     expect(state().invite).toBeNull();
   });
 
+  it("counts as an invite join from the call until it is finished, even once the match is found", () => {
+    const { session, state } = setup();
+    session.joinInvite("PLAY42", "Sam");
+    // Visible straight away, before the connection opens or any change is rendered.
+    expect(state().invite).not.toBeNull();
+    session.handleMessage({
+      type: "match_found",
+      gameId: "g1",
+      playerRole: "player2",
+      opponentName: "Sam",
+      opponentPlayerId: "sam",
+      matchType: "friend",
+    });
+    session.setFlowState("matched");
+    expect(state().invite).not.toBeNull();
+    session.finishInviteJoin();
+    expect(state().invite).toBeNull();
+  });
+
   it("stops when the friend never arrives", () => {
     const { session, advance, state, events } = inviting();
     session.handleMessage({ type: "room_joined", roomCode: "PLAY42" });
@@ -392,6 +429,30 @@ describe("joining the room an accepted invite reserved", () => {
     expect(socket.sent).toContainEqual({ type: "leave_room" });
     expect(state()).toMatchObject({ status: "idle", invite: null, error: null });
     expect(pendingTimers()).toBe(0);
+  });
+
+  it("ends when the player leaves or starts another room instead", () => {
+    for (const act of [
+      (session: ReturnType<typeof setup>["session"]) => session.leave(),
+      (session: ReturnType<typeof setup>["session"]) => session.create(),
+      (session: ReturnType<typeof setup>["session"]) => session.join("DUEL42"),
+    ]) {
+      const { session, state, advance, pendingTimers } = inviting();
+      session.handleMessage({ type: "room_joined", roomCode: "PLAY42" });
+      act(session);
+      expect(state().invite).toBeNull();
+      // The "Starting match" timeout is gone and never fires later.
+      advance(INVITE_MATCH_TIMEOUT_MS * 2);
+      expect(state().invite).toBeNull();
+      expect(pendingTimers()).toBe(0);
+    }
+  });
+
+  it("keeps a failed invite on screen when a typed code is invalid", () => {
+    const { session, state } = inviting();
+    session.handleMessage({ type: "room_error", code: "ROOM_FULL", message: "Room is full." });
+    expect(session.join("abc")).toBe(false);
+    expect(state().invite?.failureMessage).toBe("Room is full.");
   });
 
   it("tells a friend trying a code while its host reconnects", () => {
